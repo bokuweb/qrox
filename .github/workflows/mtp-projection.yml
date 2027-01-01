@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      unroll_head:
+        description: Compare prepared two-position vocabulary projection
+        type: boolean
+        default: false
       first_window:
         description: Compare online MTP confidence adjustment instead of shared projection
         type: boolean
@@ -21,6 +25,10 @@ jobs:
       - name: Check and time synthetic Q8 projections
         run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.unroll_head }}" == true ]]; then
+            [[ "${{ inputs.first_window }}" != true ]] || exit 2
+            exit 0
+          fi
           if [[ "${{ inputs.first_window }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::First-window timing requires AMD EPYC with AVX-512 VNNI"
@@ -36,7 +44,9 @@ jobs:
       - name: Compare warmed single-sequence synthetic decode on AMD
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
-            if [[ "${{ inputs.first_window }}" == true ]]; then
+            if [[ "${{ inputs.unroll_head }}" == true ]]; then
+              export QROX_COMPARE_UNROLL_HEAD=1
+            elif [[ "${{ inputs.first_window }}" == true ]]; then
               export QROX_COMPARE_FIRST_WINDOW=1
             else
               export QROX_COMPARE_SHARE_TOKEN=1

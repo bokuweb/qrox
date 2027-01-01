@@ -2714,6 +2714,8 @@ fn reject_pair_preserves_accepted_and_corrected_ids() {
     assert!(reject_pair(&w, &x, 1027).is_err());
 }
 
+pub const UNROLLED_HEAD: u16 = 1;
+
 // A trimmed DFlash proposal still needs the first rejected token's score.
 // Reuse activation corrections and scales across the entire vocabulary.
 // The original row-major weights remain available for draft rescoring.
@@ -2725,7 +2727,12 @@ pub fn packed_pair_head(w: &[Block], x: &[Block], bits: u16) -> std::io::Result<
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if !x.is_empty() && x.len().is_multiple_of(2) && matches!(bits, 256 | 512) {
+    if bits == UNROLLED_HEAD {
+        let pair = q8::prepare_pair(x).ok_or(std::io::ErrorKind::InvalidInput)?;
+        return winners::<2, 256>(w, x.len() / 2, |tile, y| {
+            q8::unrolled_prefix(tile, std::slice::from_ref(&pair), y)
+        });
+    } else if !x.is_empty() && x.len().is_multiple_of(2) && matches!(bits, 256 | 512) {
         let packed: Vec<_> = q8::packed::dual(x).collect();
         let kernel = if bits == 256 {
             q8::packed::apply_dual_ymm::<2>

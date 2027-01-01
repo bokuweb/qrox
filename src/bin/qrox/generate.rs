@@ -1057,7 +1057,11 @@ pub fn run(
         Ok("512") if NATIVE_VNNI => 512,
         _ => return Err(invalid()),
     };
-    if pair_head != 0
+    let unroll_heads = flags("QROX_MTP_UNROLL_HEAD", "0")?;
+    if unroll_heads.contains(&true) && (!NATIVE_VNNI || pair_head != 0) {
+        return Err(invalid());
+    }
+    if (pair_head != 0 || unroll_heads.contains(&true))
         && (reject_head.contains(&true) || flash_reject.contains(&true)
             || head_panels.contains(&true)
             || coarse_heads.iter().any(Option::is_some))
@@ -1987,7 +1991,11 @@ pub fn run(
                 // when rejection is off. Keep non-MTP schedules unchanged.
                 || (auto_head_columns && cfg!(all(target_arch = "aarch64", target_os = "macos")) && mtp > 0))
                 && !head_panels[round % head_panels.len()],
-            pair_head,
+            pair_head: if unroll_heads[round % unroll_heads.len()] {
+                crate::parallel::UNROLLED_HEAD
+            } else {
+                pair_head
+            },
             reject_head,
             probe_head: reject_head && probe_head[round % probe_head.len()],
             trim_head_mix: trim_head_mix[round % trim_head_mix.len()],
@@ -9126,6 +9134,7 @@ impl Model {
             );
         }
         if trace {
+            println!("mtp_unroll_head={}", execution.pair_head == crate::parallel::UNROLLED_HEAD);
             if execution.pair_head != 0 {
                 println!("mtp_pair_head={}", execution.pair_head);
             }

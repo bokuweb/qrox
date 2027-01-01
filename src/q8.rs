@@ -1633,7 +1633,12 @@ pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
-pub fn unrolled_prefix(matrix: &[Block], inputs: &[UnrolledPair], out: &mut [[f32; 6]]) -> bool {
+pub fn unrolled_prefix<const STRIDE: usize>(
+    matrix: &[Block], inputs: &[UnrolledPair], out: &mut [[f32; STRIDE]],
+) -> bool {
+    if STRIDE < 2 {
+        return false;
+    }
     use core::arch::x86_64::*;
     let [packed] = inputs else { return false };
     let n = packed.n;
@@ -1942,6 +1947,12 @@ mod tests {
                     assert!(!unrolled_prefix(&w[1..], p, &mut raw));
                     assert!(!unrolled_prefix(&w, &[], &mut raw));
                     assert!(unrolled_prefix(&w, p, &mut raw));
+                    let mut head = std::vec![[0.; 2]; rows];
+                    assert!(!unrolled_prefix(&w, p, &mut [[0.; 1]; 1]));
+                    assert!(unrolled_prefix(&w, p, &mut head));
+                    for (row, pair) in a.iter().zip(head) {
+                        assert_eq!([row[0], row[1]].map(f32::to_bits), pair.map(f32::to_bits));
+                    }
                     for (expected, actual) in a.iter().zip(raw) {
                         assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
                     }
