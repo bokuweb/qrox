@@ -615,8 +615,10 @@ thread_local! {
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_TRIPLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TRIPLE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static AHEAD_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SCALE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static AHEAD_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static TUNED_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_SHUFFLE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1081,7 +1083,10 @@ thread_local! {
 fn paired_q6<const K: usize>(w: &[u8], q: &[[Input; K]; 2], y: [&mut [f32]; 2]) -> bool {
     if TUNED_PAIR.get() {
         TUNED_CALLS.set(TUNED_CALLS.get() + 1);
-        if SCALE_PAIR.get() {
+        if K == 8 && AHEAD_PAIR.get() {
+            AHEAD_CALLS.set(AHEAD_CALLS.get() + 1);
+            q6::matvec_pair_prefetch(w, q, y)
+        } else if SCALE_PAIR.get() {
             q6::matvec_pair_scales::<K, true>(w, q, y)
         } else {
             q6::matvec_tuned_pair(w, q, y)

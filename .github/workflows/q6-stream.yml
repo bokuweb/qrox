@@ -117,8 +117,12 @@ jobs:
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
             ./q6-tests q6:: --test-threads=1
             ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
-            if [[ "${{ inputs.pair_prefetch }}" == true ]]; then exit 0; fi
-            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1 QROX_COMPARE_SCALE_PAIR=1
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1
+            if [[ "${{ inputs.pair_prefetch }}" == true ]]; then
+              export QROX_COMPARE_AHEAD_PAIR=1
+            else
+              export QROX_COMPARE_SCALE_PAIR=1
+            fi
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi

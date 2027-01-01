@@ -1175,6 +1175,15 @@ pub fn matvec_pair_scales<const K: usize, const PACK: bool>(
     }
 }
 
+/// Pair gate/up only. Prefetch the next selected row, never a guessed expert.
+pub fn matvec_pair_prefetch<const K: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 2],
+    y: [&mut [f32]; 2],
+) -> bool {
+    K == 8 && two_stream::<K, 2, 4, 0, false, false, true, false, 1, 64>(w, x.each_ref(), y)
+}
+
 /// Three positions sharing one expert. Pack the activation correction once
 /// per block and shuffle the signed scales within each 128-bit lane.
 pub fn matvec_tuned_triple<const K: usize>(

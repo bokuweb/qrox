@@ -375,7 +375,7 @@ fn automatic_q6_respects_overrides() {
 
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
-const SPLIT_OPTIONS: [&str; 9] = [
+const SPLIT_OPTIONS: [&str; 10] = [
     "QROX_MTP_SPLIT",
     "QROX_MTP_GROUP_SPLIT",
     "QROX_MTP_STACK_PAIR",
@@ -385,6 +385,7 @@ const SPLIT_OPTIONS: [&str; 9] = [
     "QROX_MTP_Q6_TWO",
     "QROX_MTP_TUNED_PAIR",
     "QROX_MTP_SCALE_PAIR",
+    "QROX_MTP_AHEAD_PAIR",
 ];
 
 fn auto_split(threads: usize, eligible: bool, configured: impl Fn(&str) -> bool) -> bool {
@@ -1092,6 +1093,7 @@ pub fn run(
     let triple_flags = flags("QROX_Q6_TRIPLE", "0")?;
     let tuned_flags = flags("QROX_MTP_TUNED_PAIR", "0")?;
     let scale_flags = flags("QROX_MTP_SCALE_PAIR", "0")?;
+    let ahead_flags = flags("QROX_MTP_AHEAD_PAIR", "0")?;
     let packed_gfni_flags = flags("QROX_Q6_GFNI_PACKED", "0")?;
     let gfni6_flags = flags("QROX_Q6_GFNI_DOWN", "0")?;
     let shuffle6_flags = flags("QROX_Q6_SHUFFLE_DOWN", "0")?;
@@ -1764,6 +1766,11 @@ pub fn run(
         let tuned_pair = pair_two == [true; 2] && tuned_flags[round % tuned_flags.len()];
         let scale_pair = tuned_pair && cfg!(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "f16c"))
             && scale_flags[round % scale_flags.len()];
+        let ahead_pair = tuned_pair && cfg!(all(target_arch = "x86_64", target_feature = "avx512vnni"))
+            && ahead_flags[round % ahead_flags.len()];
+        if ahead_pair && scale_pair {
+            return Err(invalid());
+        }
         let packed_gfni = cfg!(target_feature = "gfni") && !six && q6_blocks4
             && packed_gfni_flags[round % packed_gfni_flags.len()];
         let q6_gfni_down = !packed_gfni && cfg!(target_feature = "gfni") && !six && q6_blocks4
@@ -1914,7 +1921,9 @@ pub fn run(
             crate::moe::TRIPLE_CALLS.set(0);
             crate::moe::TUNED_PAIR.set(tuned_pair);
             crate::moe::SCALE_PAIR.set(scale_pair);
+            crate::moe::AHEAD_PAIR.set(ahead_pair);
             crate::moe::TUNED_CALLS.set(0);
+            crate::moe::AHEAD_CALLS.set(0);
             crate::moe::Q6_GFNI_CALLS.set(0);
             crate::moe::Q6_SHUFFLE_DOWN.set(q6_shuffle_down);
             crate::moe::Q6_SPARSE_DOWN.set(q6_sparse_down);
@@ -2555,10 +2564,11 @@ pub fn run(
             let mut joins = 0;
             let mut borrowed = 0;
             let mut tuned_calls = 0;
+            let mut ahead_calls = 0;
             let mut triple_calls = 0;
             let mut packed_calls = [0usize; 2];
             let mut gfni_calls = 0;
-            for (counts, hits, recycled, joined, z, gfni, tuned, triples, packed) in pool.broadcast(|_| {
+            for (counts, hits, recycled, joined, z, gfni, tuned, ahead, triples, packed) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
@@ -2567,6 +2577,7 @@ pub fn run(
                     gdn::BORROW_Z_CALLS.take(),
                     crate::moe::Q6_GFNI_CALLS.take(),
                     crate::moe::TUNED_CALLS.take(),
+                    crate::moe::AHEAD_CALLS.take(),
                     crate::moe::TRIPLE_CALLS.take(),
                     crate::moe::Q6_PACKED_CALLS.take(),
                 )
@@ -2576,6 +2587,7 @@ pub fn run(
                 joins += joined;
                 borrowed += z;
                 tuned_calls += tuned;
+                ahead_calls += ahead;
                 triple_calls += triples;
                 for (sum, n) in packed_calls.iter_mut().zip(packed) {
                     *sum += n;
@@ -2590,6 +2602,7 @@ pub fn run(
             println!("q6_tuned_triple={tuned_triple} calls={triple_calls}");
             println!("q6_tuned_pair={tuned_pair} calls={tuned_calls}");
             println!("q6_scale_pair={scale_pair}");
+            println!("q6_ahead_pair={ahead_pair} calls={ahead_calls}");
             println!("q6_gfni_packed={packed_gfni} gate_up={} down={}", packed_calls[0], packed_calls[1]);
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");
             println!("gdn_borrow_z={borrow_z} calls={borrowed}");
