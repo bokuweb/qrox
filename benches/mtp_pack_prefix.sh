@@ -56,6 +56,7 @@ BEGIN {split(ENVIRON["QROX_MTP_LOW_WINDOW"], low, ","); split(ENVIRON["QROX_GDN_
 /^mtp_first_bypassed=/ && ENVIRON["QROX_COMPARE_LOW_WINDOW"]==1 {
     split($1,bypass,"=")
     if (++reports!=lw || (!low[lw] && bypass[2]!=0)) bad=1
+    if (ENVIRON["QROX_SYNTHETIC_SHIFT_DRAFT"]==1 && low[lw] && !bypass[2]) bad=1
     skipped+=bypass[2]
 }
 /^mtp_single_window=/ && ENVIRON["QROX_COMPARE_SINGLE_WINDOW"]==1 {

@@ -82,10 +82,13 @@ def main():
     # Regions of data. Tensors point into them and overlap.
     floats = struct.pack("<2048f", *(rng.gauss(0, 0.02) for _ in range(2048)))
     identity = bytearray(size(8, [2 * WIDTH, WIDTH]))
+    # Corrupt only the synthetic draft projection to exercise long miss runs.
+    shift = 1 if os.getenv("QROX_SYNTHETIC_SHIFT_DRAFT") == "1" else 0
     for row in range(WIDTH):
-        at = (row * 128 + row // 32) * 34
+        col = (row + shift) % WIDTH
+        at = (row * 128 + col // 32) * 34
         identity[at:at + 2] = f16(1 / 127)
-        identity[at + 2 + row % 32] = 127
+        identity[at + 2 + col % 32] = 127
     regions = {
         "dense": dense(size(8, [WIDTH, VOCAB]), 1e-4 * noise, random_bytes),
         "tokens": q6(size(14, [WIDTH, VOCAB]), 0.007, random_bytes),

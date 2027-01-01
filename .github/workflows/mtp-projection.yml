@@ -15,6 +15,10 @@ on:
         description: Compare prepared two-position vocabulary projection
         type: boolean
         default: false
+      shifted_draft:
+        description: Stress low_window with a shifted synthetic draft projection
+        type: boolean
+        default: false
       low_window:
         description: Test cost-aware bypass after two low-confidence misses
         type: boolean
@@ -46,6 +50,7 @@ jobs:
           persist-credentials: false
       - name: Check and time synthetic Q8 projections
         run: |
+          if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
           if [[ "${{ inputs.low_window }}" == true ]]; then
             [[ "$QROX_SIGN_MODE" == 0 && "${{ inputs.first_window }}" != true && "${{ inputs.single_window }}" != true && "${{ inputs.weak_window }}" != true && "${{ inputs.unroll_head }}" != true && "${{ inputs.join_ba }}" != true ]] || exit 2
@@ -99,6 +104,10 @@ jobs:
               export QROX_COMPARE_UNROLL_HEAD=1
             elif [[ "${{ inputs.low_window }}" == true ]]; then
               export QROX_COMPARE_LOW_WINDOW=1
+              if [[ "${{ inputs.shifted_draft }}" == true ]]; then
+                export QROX_SYNTHETIC_SHIFT_DRAFT=1
+                echo "Synthetic draft projection shifted by one input column"
+              fi
             elif [[ "${{ inputs.single_window }}" == true ]]; then
               export QROX_COMPARE_SINGLE_WINDOW=1
             elif [[ "${{ inputs.weak_window }}" == true ]]; then

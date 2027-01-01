@@ -165,6 +165,38 @@ fn low_window_excludes_strong_and_extendable_tokens_and_prices_lost_hits() {
 }
 
 #[test]
+fn low_window_replays_first_token_outcomes_until_the_cursor_would_change() {
+    // Only first guesses below 0.5, in order, from Q6 traces. Fixed costs
+    // isolate the controller from paging and are not measured latencies.
+    let replay = |outcomes: &str, scalar_ms| {
+        let base = Confidence::new(0, 80, 95, 0).unwrap();
+        let pair = super::MtpCost::default();
+        let mut w = FirstWindow::low(base);
+        let mut avoided = 0;
+        for (pos, hit) in outcomes.bytes().enumerate() {
+            let hit = hit == b'1';
+            let policy = w.choose(base, &pair, false);
+            assert!(!policy.thresholds(0, 0.5).0);
+            if policy.thresholds(0, 0.25).0 {
+                w.scalar_result(hit, Duration::from_millis(scalar_ms));
+                if hit {
+                    return (avoided, Some(pos + 1));
+                }
+                avoided += 1;
+            } else {
+                w.observe(hit);
+                w.record_single(0.25, 1, Duration::from_millis(10));
+            }
+        }
+        (avoided, None)
+    };
+    assert_eq!(replay("0000000000000", 8), (11, None)); // library
+    assert_eq!(replay("00000001000000000000", 8), (5, Some(8))); // bakery
+    assert_eq!(replay("1100001010001100100001", 8), (2, Some(13))); // story
+    assert_eq!(replay("0000000000000", 11), (3, None));
+}
+
+#[test]
 fn single_window_excludes_guesses_already_rejected_by_the_first_threshold() {
     let base = Confidence::new(40, 55, 95, 0).unwrap();
     let mut window = FirstWindow::new(base, true);

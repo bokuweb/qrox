@@ -1807,3 +1807,26 @@ storyは8回とも標準版80 IDと一致。無効時は38検証41採択、
 残り3回は10検証5採択と通常生成15回。標準版との分岐は残る。
 major faultsはstory 142984〜448907、library 0〜221984。
 ページ読み込みの影響が大きいため速度判定から除外。
+
+### 低確率の先頭候補だけを追跡する再生テスト
+
+Q6の保存済み実モデルログから先頭候補の確率が0.5未満の箇所を抽出。
+テストではその採否だけを順に再生し、確率は一律0.25、下書き込みの通常生成を
+8 ms、2列検証を10 msと仮定した。これらは制御のための仮の値で、速度の測定値ではない。
+正しい候補を見送ると次の下書き位置が変わるため、そこで集計を終了する。
+
+| 入力 | 低確率の候補数 | 不採択になる検証を回避 | 最初に見送る正解の位置（低確率候補内） |
+|---|---:|---:|---:|
+| library | 13 | 11 | なし |
+| bakery | 20 | 5 | 8 |
+| story | 22 | 2 | 13 |
+
+libraryで通常生成を11 msに変更すると、3回の試行後に検証に戻る。
+見送り時も本体が次のトークンを選ぶ。下書き計算は残る。
+再生はトークン列やKV状態の一致を検証しない。日本語の既知の分岐も未解消。
+
+```sh
+RUSTFLAGS='-C target-cpu=native' cargo test --locked --bin qrox low_window_
+QROX_COMPARE_LOW_WINDOW=1 QROX_THREADS=4 QROX_Q8_EVEN=1 QROX_POLICY_CAP=2 \
+  bash benches/mtp_policy.sh "$model_q6" profiles/m1-qwen4/story.ids profiles/m1-qwen4/story-q6-greedy.ids
+```
