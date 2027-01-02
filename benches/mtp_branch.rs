@@ -80,8 +80,19 @@ fn fixed(rows: &[Path], fork: bool, costs: &[f64; 6]) -> (usize, f64) {
 // A separate oracle chooses only the correct child among the top k,
 // with no extra verification slots. It measures the value of reranking.
 fn rerank(rows: &[Path], cap: usize) -> Vec<Path> {
+    depth_mask(rows, cap, 31)
+}
+
+// Bit zero controls the first proposal. Later ranks are conditional on
+// the entire correct prefix, so best() must still stop at the first miss.
+fn depth_mask(rows: &[Path], cap: usize, mask: u8) -> Vec<Path> {
     rows.iter()
-        .map(|path| path.map(|rank| usize::from((1..=cap).contains(&rank))))
+        .map(|path| {
+            std::array::from_fn(|i| {
+                let limit = if mask & (1 << i) != 0 { cap } else { 1 };
+                usize::from((1..=limit).contains(&path[i]))
+            })
+        })
         .collect()
 }
 
@@ -158,6 +169,14 @@ fn main() {
         );
     }
     for cap in [2, 5, 128] {
+        for mask in [1, 2, 4, 8, 16, 3, 7, 15, 30, 31] {
+            let chosen = depth_mask(&rows, cap, mask);
+            println!(
+                "depth_cap={cap} mask={mask} rounds={} proxy_ms={:.3}",
+                best(&chosen, 1, &[1.; 6]),
+                best(&chosen, 1, &ms)
+            );
+        }
         let chosen = rerank(&rows, cap);
         println!(
             "rerank={cap} rounds={} cost_ms={:.3}",
@@ -174,6 +193,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn later_corrections_need_a_reachable_prefix() {
+        let mut rows = [[0; 5]; 4];
+        rows[0] = [1, 2, 3, 0, 0];
+        let rounds = |mask| best(&depth_mask(&rows, 3, mask), 1, &[1.; 6]);
+        assert_eq!(rounds(4), 3.);
+        assert_eq!(rounds(2), 2.);
+        assert_eq!(rounds(6), 1.);
+        rows[0][1] = 0;
+        assert_eq!(best(&depth_mask(&rows, 128, 31), 1, &[1.; 6]), 3.);
+    }
+
     #[test]
     fn optional_mixer_can_be_absent() {
         report_mix(&[], &[[1, 0, 0, 0, 0]], &[1.; 6]);

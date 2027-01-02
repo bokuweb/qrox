@@ -1,12 +1,13 @@
 //! Read QROX_MTP_SHADOW=1 diagnostics for exactly one generation from stdin.
-//! Only hit counts and draft probabilities are needed. No token IDs.
+//! Token IDs are read only for the optional QROX_SHADOW_COPY_PROMPT analysis.
+mod mtp_copy_bound;
 #[path = "../src/bin/qrox/rejection.rs"]
 mod rejection;
 #[path = "../src/bin/qrox/calibration.rs"]
 mod calibration;
 use std::io::{self, BufRead};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Row {
     hits: usize,
     rank: usize,
@@ -441,11 +442,37 @@ fn weak_third(rows: &[Row], child_floor: f32) -> (usize, [usize; 3]) {
     (probes, extra_hits)
 }
 
+// When the first proposal is weak, verify only the runner-up.
+// Descendants of the displaced token cannot be reused.
+fn swap_weak(rows: &[Row], floor: f32) -> Vec<Row> {
+    let mut changed = rows.to_vec();
+    for row in &mut changed {
+        if row.prefix[0] < floor {
+            row.prefix.truncate(1);
+            row.hits = usize::from(row.hits == 0 && row.rank == 2);
+            row.rank = if row.hits == 1 { 1 } else { 0 };
+        }
+    }
+    changed
+}
+
+#[test]
+fn swapped_first_discards_old_descendants() {
+    let row = |hits, rank| Row { hits, rank, prefix: vec![0.15, 0.1] };
+    let swapped = swap_weak(&[row(1, 2), row(0, 2), row(0, 0)], 0.2);
+    assert_eq!(swapped.iter().map(|r| r.hits).collect::<Vec<_>>(), [0, 1, 0]);
+    assert!(swapped.iter().all(|r| r.prefix.len() == 1));
+}
+
 fn main() {
+    let mut copy = std::env::var_os("QROX_SHADOW_COPY_PROMPT").map(mtp_copy_bound::Trace::new);
     let mut recycled = vec![];
     let mut probes = vec![];
     let mut rows = vec![];
     for line in io::stdin().lock().lines().map(Result::unwrap) {
+        if let Some(trace) = &mut copy {
+            trace.read(&line);
+        }
         if line.starts_with("mtp_recycle=") {
             recycled.push(parse_recycle(&line, recycled.len()));
         } else if line.starts_with("mtp_delta=") {
@@ -477,6 +504,21 @@ fn main() {
     }
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.prefix.len(), 5.min(rows.len() - i));
+    }
+    if let Some(trace) = copy {
+        trace.report(&rows);
+    }
+    for pct in [0, 10, 20, 30, 40] {
+        let floor = pct as f32 / 100.;
+        let swapped = swap_weak(&rows, floor);
+        for (policy, input, first) in [
+            ("swap", swapped.as_slice(), 0.),
+            ("skip", rows.as_slice(), floor),
+        ] {
+            let stats = simulate_policy(input, 5, 0.8, 0.7, 0., first);
+            println!("weak_first={pct} policy={policy} passes={} drafts={} rejected={} widths={:?}",
+                stats.passes, stats.scored, stats.rejected, stats.widths);
+        }
     }
     for pct in [0, 85, 95, 99] {
         let (probes, [zero, one, two]) = weak_third(&rows, pct as f32 / 100.);
