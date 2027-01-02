@@ -124,10 +124,14 @@ jobs:
           if [[ "${{ inputs.pair_sum }}" == true ]]; then
             if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then
               for trial in 1 2 3; do
+                echo "GDN pair reduction trial $trial"
                 cargo test --release --locked --bin qrox profile_pair_sum -- --ignored --nocapture | tee sums.log
                 test "$(grep -c 'pair_sum steps=' sums.log)" -eq 7
                 grep -q '1 passed; 0 failed' sums.log
               done
+            else
+              echo "::notice::GDN pair timing skipped. Requires AMD EPYC with AVX-512F."
+              echo "GDN pair timing skipped on $(lscpu | grep '^Model name')" >> "$GITHUB_STEP_SUMMARY"
             fi
             exit 0
           fi
