@@ -7055,3 +7055,27 @@ QROX_PROFILE_REJECT=1 は同じ下書きに対して全行走査、通常の早�
 ```sh
 QROX_THREADS=4 benches/mtp_reject_live.sh "$model" profiles/m1-qwen4/story.ids profiles/m1-qwen4/story-q6-greedy.ids
 ```
+
+### 2位置の検証でgateとupを同じワーカーにまとめる試験
+
+前節の動的制御では33回中28回が2位置の検証だった。共有Expertはすでに
+2位置の重みを一緒に読んでいる。そこでdownを共通キューに積む flat_two について、
+ワーカーに別の仕事が残る間だけgateとupを逐次計算し、タスク分割を減らした。
+M1 Proで合成Q5_K/Q6_K重み128組を巡回。各設定で4回暖機後32回、実行順を交替。
+全出力のビット一致を検査し、基準時間の中央値を変更後の中央値で割った。
+下表は2、4、6スレッドを変えながら3巡したときの各倍率の中央値。
+
+| スレッド | 共有0/8 | 共有4/8 | 共有8/8 |
+|---:|---:|---:|---:|
+| 2 | 1.022 | 0.980 | 0.978 |
+| 4 | 0.924 | 1.033 | 0.617 |
+| 6 | 1.183 | 0.880 | 1.219 |
+
+4スレッド・共有8個は0.568〜1.268倍と変動も大きい。安定した短縮は確認できず、
+試験経路はテストビルドに限定した。AMD実機および実モデルの生成速度は未測定。
+
+```sh
+for n in 4 6 2 4 6 2 4 6 2; do
+  RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_busy_flat_two -- --ignored --nocapture
+done
+```

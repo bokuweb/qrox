@@ -1258,7 +1258,7 @@ fn quarter_pair(
     stage_down: bool,
 ) {
     use rayon::prelude::*;
-    let h = pair_hidden(gate, up, q, wide, two[0]);
+    let h = pair_hidden::<false>(gate, up, q, wide, two[0]);
     left.par_chunks_exact_mut(512)
         .zip(right.par_chunks_exact_mut(512))
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
@@ -1268,7 +1268,7 @@ fn quarter_pair(
 }
 
 #[cfg(feature = "runtime")]
-fn pair_hidden(
+fn pair_hidden<const BUSY: bool>(
     gate: &Matrix,
     up: &Matrix,
     q: &[[Input; 8]; 2],
@@ -1284,7 +1284,11 @@ fn pair_hidden(
             pair_rows(m, &m.1[half * size..(half + 1) * size], q, &mut y, wide, two);
             y
         };
-        let (mut a, b) = rayon::join(|| project(gate), || project(up));
+        let (mut a, b) = if BUSY && rayon_core::current_thread_has_pending_tasks() == Some(true) {
+            (project(gate), project(up))
+        } else {
+            rayon::join(|| project(gate), || project(up))
+        };
         std::array::from_fn::<_, 2, _>(|i| {
             crate::silu::apply(&mut a[i], &b[i]);
             quant(&a[i])
@@ -1326,7 +1330,7 @@ fn pair_down(
 // All two-position experts share a single down queue. Keep the quantized
 // hidden blocks alive until every quarter finishes. No reduction is split.
 #[cfg(feature = "runtime")]
-fn flat_two(
+fn flat_two<const BUSY: bool>(
     groups: Vec<ExpertGroup<'_>>,
     experts: &[[Matrix; 3]],
     inputs: &[[Input; 8]],
@@ -1344,9 +1348,9 @@ fn flat_two(
         .map(|(g, _)| {
             let weights = &experts[g[0].0];
             if g.len() == 1 {
-                Hidden::One(split_hidden(&inputs[g[0].1 / 8], weights))
+                Hidden::One(split_hidden_mode::<BUSY, false>(&inputs[g[0].1 / 8], weights))
             } else {
-                Hidden::Both(pair_hidden(
+                Hidden::Both(pair_hidden::<BUSY>(
                     &weights[0],
                     &weights[1],
                     inputs.try_into().unwrap(),
@@ -1835,7 +1839,13 @@ fn dispatch_groups(
             stats.flat_calls += 1;
             LIVE_EXPERT_PROFILE.set(Some(stats));
         }
-        return flat_two(groups, experts, inputs, wide, two, stage_down);
+        // Experimental only. Coalescing the projections regressed several
+        // sharing ratios on M1. Keep production scheduling unchanged.
+        #[cfg(test)]
+        if busy_split {
+            return flat_two::<true>(groups, experts, inputs, wide, two, stage_down);
+        }
+        return flat_two::<false>(groups, experts, inputs, wide, two, stage_down);
     }
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
@@ -3690,7 +3700,8 @@ fn flat_two_matches_quarters_and_rejects_reordered_slots() {
         for id in 0..2 {
             for slots in [[2, 11], [11, 2], [2, 3]] {
                 let jobs = [(id, slots[0]), (id, slots[1]), (1 - id, 9), (id, 1)];
-                let run = |flat| {
+                let run = |flat, busy| {
+                    LIVE_BUSY_SPLIT.set(busy);
                     LIVE_FLAT_TWO.set(flat);
                     let mut out = vec![[f32::NAN; 2048]; 4];
                     let (pair, singles) = out.split_at_mut(2);
@@ -3706,14 +3717,17 @@ fn flat_two_matches_quarters_and_rejects_reordered_slots() {
                     );
                     out
                 };
-                let expected = run(false);
-                let actual = run(true);
+                let expected = run(false, false);
+                let actual = run(true, false);
+                let busy = run(true, true);
+                assert!(actual.as_flattened().iter().zip(busy.as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
                 assert!(actual
                     .as_flattened()
                     .iter()
                     .zip(expected.as_flattened())
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
-                assert_eq!(LIVE_EXPERT_PROFILE.get().unwrap().flat_calls, id + 1);
+                assert_eq!(LIVE_EXPERT_PROFILE.get().unwrap().flat_calls, 2 * (id + 1));
             }
         }
     });
@@ -6950,18 +6964,25 @@ fn profile_live_router_tiles() {
 #[test]
 #[ignore = "stream mixed Q5/Q6 experts for two positions in release mode"]
 fn profile_flat_two() {
-    profile_two_schedules(false);
+    profile_two_schedules(false, false);
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "compare two and four tasks on singleton experts in release mode"]
 fn profile_half_single() {
-    profile_two_schedules(true);
+    profile_two_schedules(true, false);
 }
 
 #[cfg(all(test, feature = "runtime"))]
-fn profile_two_schedules(half: bool) {
+#[test]
+#[ignore = "benchmark gate/up task coalescing with a shared down queue"]
+fn profile_busy_flat_two() {
+    profile_two_schedules(false, true);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_two_schedules(half: bool, busy: bool) {
     let (q, _) = fixture(14, 210, (14, 210), 42);
     let mut r = q;
     r.rotate_left(1);
@@ -6995,7 +7016,8 @@ fn profile_two_schedules(half: bool) {
             for mode in [round % 2, 1 - round % 2] {
                 let start = Instant::now();
                 pool.install(|| {
-                    LIVE_FLAT_TWO.set(!half && mode == 1);
+                    LIVE_FLAT_TWO.set(busy || (!half && mode == 1));
+                    LIVE_BUSY_SPLIT.set(busy && mode == 1);
                     LIVE_HALF_SINGLE.set(half && mode == 1);
                     let (pairs, singles) = out[mode].split_at_mut(2 * shared);
                     let (both, one) = jobs.split_at(2 * shared);
@@ -7028,9 +7050,10 @@ fn profile_two_schedules(half: bool) {
             v.sort_unstable_by(f64::total_cmp);
             (v[15] + v[16]) / 2.
         });
-        let label = if half { "half" } else { "flat" };
+        let label = if busy { "busy_flat" } else if half { "half" } else { "flat" };
+        let base = if busy { "flat" } else { "nested" };
         println!(
-            "threads={} shared={shared} nested_us={nested:.1} {label}_us={variant:.1} speedup={:.3}",
+            "threads={} shared={shared} {base}_us={nested:.1} {label}_us={variant:.1} speedup={:.3}",
             pool.current_num_threads(),
             nested / variant
         );
