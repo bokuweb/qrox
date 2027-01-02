@@ -1766,6 +1766,50 @@ mod tests {
         best[0]
     }
 
+    // With perfect proposals, each pass gets one bonus token for free.
+    // Re-optimize the partition for each price: the best cuts can change.
+    fn priced_floor(
+        layers: &[(u64, Vec<[u8; 8]>)],
+        positions: usize,
+        width: usize,
+        fixed: u64,
+        draft: u64,
+    ) -> (u64, usize) {
+        let (bytes, calls) = target_floor(layers, &vec![positions; positions], width, fixed - draft);
+        (bytes + positions as u64 * draft, calls)
+    }
+
+    // Wider passes retain every narrower partition, so feasibility is monotonic.
+    fn minimum_width(n: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut lo = 1;
+        let mut hi = n + 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        (lo <= n).then_some(lo)
+    }
+
+    #[test]
+    fn draft_price_changes_the_best_verified_partition() {
+        let a = [0, 1, 2, 3, 4, 5, 6, 7];
+        let b = [8, 9, 10, 11, 12, 13, 14, 15];
+        let rows = [(1, vec![a, b, b, a])];
+        assert_eq!(priced_floor(&rows, 4, 2, 10, 0), (52, 2));
+        assert_eq!(priced_floor(&rows, 4, 2, 10, 5), (59, 3));
+        assert_eq!(priced_floor(&rows, 4, 1, 10, 5), (72, 4));
+        assert_eq!(priced_floor(&rows, 4, 6, 10, 5), (41, 1));
+        let width = |budget| minimum_width(4, |w| priced_floor(&rows, 4, w, 10, 5).0 <= budget);
+        assert_eq!(width(72), Some(1));
+        assert_eq!(width(59), Some(2));
+        assert_eq!(width(41), Some(4));
+        assert_eq!(width(40), None);
+    }
+
     #[test]
     fn route_floor_distinguishes_layer_reuse_and_misses() {
         let a = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -2269,6 +2313,21 @@ mod tests {
                         "verified_floor path={} n={n} width={width} bytes={bytes} calls={calls}",
                         path.display()
                     );
+                }
+                // A hypothetical width beyond six measures required reuse,
+                // not an available verifier. Ignore rejected rows and KV.
+                if let Ok(prices) = std::env::var("QROX_PROFILE_DRAFT_BYTES") {
+                    let budget = bytes * n as u64 / 4;
+                    for price in prices.split(',') {
+                        let draft = price.parse::<u64>().unwrap();
+                        assert!(draft <= fixed);
+                        let cost = |width| priced_floor(&layers, n, width, fixed, draft);
+                        let limit = minimum_width(n, |w| cost(w).0 <= budget);
+                        let (six, _) = cost(6);
+                        let (best, calls) = cost(limit.unwrap_or(n));
+                        let width = limit.unwrap_or(0);
+                        eprintln!("priced_floor n={n} draft_bytes={draft} budget={budget} six={six} min_width={width} bytes={best} calls={calls}");
+                    }
                 }
                 // Optional teacher-forced ranks on the same sequence. Grant a
                 // free oracle reranker, with no charge for rejected candidates.
