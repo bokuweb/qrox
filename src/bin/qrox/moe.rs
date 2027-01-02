@@ -2800,7 +2800,7 @@ impl Layer {
             let selected = match live {
                 #[cfg(target_arch = "x86_64")]
                 [a, b] if short && tiled && self.paired_router => match &self.router {
-                    Router::Full(w) => route_pair::<8>(w, [x[*a], x[*b]]).to_vec(),
+                    Router::Full(w) => route_pair::<4>(w, [x[*a], x[*b]]).to_vec(),
                     Router::Compact(_) => self.router.live(x, &[*a, *b], tiled),
                 },
                 [a, b] if short => self.router.live(x, &[*a, *b], tiled),
