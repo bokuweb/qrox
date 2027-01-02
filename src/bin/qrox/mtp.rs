@@ -24,6 +24,7 @@ pub(super) struct Confidence {
     extend: f32,
     probe_at: usize,
     probe_floor: f32,
+    probe_keep: f32,
     pub second_pct: u8,
     pub compact_tail: bool,
 }
@@ -107,6 +108,24 @@ impl ChainGate {
             }
         }
     }
+}
+
+#[test]
+fn probe_keep_only_prunes_the_extra_position() {
+    let mut policy = Confidence::new(40, 55, 75, 75).unwrap();
+    policy.set_probe_floor(90);
+    policy.set_probe_keep(90);
+    let mut gate = ChainGate::default();
+    let cold = gate.probe(0, 5, policy).1;
+    assert_eq!(cold.conditional(0, 1., 0.91), (false, true));
+    assert_eq!(cold.conditional(1, 0.91, 0.80), (true, false));
+    assert_eq!(cold.conditional(1, 0.91, 0.83), (false, true));
+    assert_eq!(policy.conditional(1, 0.91, 0.80), (false, true));
+    gate.observe(0, 1, 1, None);
+    gate.observe(2, 1, 1, None);
+    let pair = gate.probe(4, 5, policy).1;
+    assert_eq!(pair.conditional(1, 0.91, 0.80), (false, false));
+    assert_eq!(pair.conditional(2, 0.91, 0.80), (true, false));
 }
 
 #[test]
@@ -803,6 +822,7 @@ impl Confidence {
             extend,
             probe_at: 0,
             probe_floor: 0.9999,
+            probe_keep: 0.,
             second_pct: 0,
             compact_tail: false,
         })
@@ -813,6 +833,11 @@ impl Confidence {
         self.probe_floor = f32::from(pct) / 100.;
     }
 
+    pub fn set_probe_keep(&mut self, pct: u8) {
+        assert!((1..=100).contains(&pct));
+        self.probe_keep = f32::from(pct) / 100.;
+    }
+
     pub fn tail_enabled(self) -> bool {
         self.extend > 0.
     }
@@ -820,6 +845,11 @@ impl Confidence {
     // A predictable continuation can follow an uncertain first token.
     // Only relax the second step. A third still needs the full prefix mass.
     fn conditional(self, scored: usize, before: f32, prefix: f32) -> (bool, bool) {
+        // Only the first draft beyond the history limit is speculative
+        // here. Compare its conditional mass without dividing by before.
+        if self.probe_at != 0 && scored == self.probe_at && prefix < before * self.probe_keep {
+            return (true, false);
+        }
         let (weak, extend) = self.thresholds(scored, prefix);
         if self.second_pct == 0 {
             return (weak, extend);

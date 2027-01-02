@@ -1406,6 +1406,7 @@ pub fn run(
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let flex = flags("QROX_MTP_FLEX", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
+    let probe_keep = percentages("QROX_MTP_PROBE_KEEP_PCT")?;
     let probe_pct = percentages("QROX_MTP_PROBE_PCT")?;
     let chain_probe = flags("QROX_MTP_CHAIN_PROBE", "0")?;
     let chain_fast = flags("QROX_MTP_CHAIN_FAST", "0")?;
@@ -2353,6 +2354,12 @@ pub fn run(
             mtp_prefix_pct,
             mtp_deep_keep_pct,
         )?;
+        let extra = probe_keep[round % probe_keep.len()];
+        if extra != 0 {
+            if !mtp_chain_probe { return Err(invalid()); }
+            mtp_confidence.set_probe_keep(extra);
+            println!("mtp_probe_keep_pct={extra}");
+        }
         let floor = probe_pct[round % probe_pct.len()];
         if floor != 0 {
             if !mtp_chain_probe { return Err(invalid()); }

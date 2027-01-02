@@ -22,6 +22,9 @@ probe_pct=${QROX_COMPARE_PROBE_PCT:-0}
 [[ $probe_pct =~ ^([0-9]|[1-9][0-9]|100)$ ]] || exit 2
 [[ $probe == 1 || $probe_pct == 0 ]] || exit 2
 export QROX_MTP_PROBE_PCT=0
+keep=${QROX_COMPARE_PROBE_KEEP_PCT:-0}
+[[ $keep =~ ^([0-9]|[1-9][0-9]|100)$ && ($probe == 1 || $keep == 0) ]] || exit 2
+export QROX_MTP_PROBE_KEEP_PCT=0
 fast=${QROX_COMPARE_CHAIN_FAST:-0}
 floor=${QROX_COMPARE_CHAIN_FLOOR:-0}
 q5=${QROX_COMPARE_CHAIN_Q5:-0}
@@ -53,6 +56,11 @@ elif [[ $probe == 1 ]]; then
     export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
     export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
     export QROX_MTP_FIRST_PCT=40 QROX_MTP_CHAIN_PROBE=0,1,0,1,1,0
+    if [[ $keep != 0 ]]; then
+        # Hold the extension policy constant and vary only the extra token.
+        export QROX_MTP_CHAIN_PROBE=1,1,1,1,1,1 QROX_MTP_PROBE_PCT=$probe_pct
+        export QROX_MTP_PROBE_KEEP_PCT=0,$keep,0,$keep,$keep,0
+    fi
 elif [[ $fast == 1 ]]; then
     # Warm up both policies, then ABBA and BAAB at equal confidence.
     export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads
@@ -76,8 +84,12 @@ if [[ $other != 0 ]]; then
     awk -f benches/mtp_threads.awk "$log"
     exit 0
 fi
-awk -v pct="$probe_pct" -v probe="$probe" -v fast="$fast" -v sweep="$floor" -v q5="$q5" '
+awk -v keep="$keep" -v pct="$probe_pct" -v probe="$probe" -v fast="$fast" -v sweep="$floor" -v q5="$q5" '
 BEGIN { split(ENVIRON[probe ? "QROX_MTP_CHAIN_PROBE" : "QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=(probe || q5) ? 6 : sweep ? 7 : fast ? 11 : 5 }
+/^mtp_probe_keep_pct=/ {
+    if (!keep || $0!="mtp_probe_keep_pct=" keep || retained[n+1]++ || (n!=1 && n!=3 && n!=4)) bad=1
+    checks++
+}
 /^mtp_probe_pct=/ {
     if (!probe || !pct || !modes[n+1] || $0!="mtp_probe_pct=" pct || seen_pct[n+1]++) bad=1
     probes++
@@ -134,12 +146,13 @@ sweep && /^seq=0 ids=/ {
 /^mtp_chain_gate=true$/ { enabled++; at=n+1 }
 /^(gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|mtp_join=|threads=|decode_live=|mtp_skipped_inputs=|mtp_depth=|mtp_expert_traffic_calls=)/ { print }
 END {
-    if (probes+0 != (pct ? 3 : 0) || live != 1 || n != rounds || enabled != ((probe || fast || sweep || q5) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (probe ? 3 : fast ? 5 : 0) || at != rounds || bad) {
+    expected=keep ? 6 : 3
+    if (checks+0 != (keep ? 3 : 0) || probes+0 != (pct ? expected : 0) || live != 1 || n != rounds || enabled != ((probe || fast || sweep || q5) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (probe ? expected : fast ? 5 : 0) || at != rounds || bad) {
         print "inconsistent live rounds, profile counters, gate settings or token IDs" > "/dev/stderr"
         exit 1
     }
     if (probe || fast) for (i=(probe ? 3 : 4);i<=rounds;i+=2) {
-        a=i+modes[i]; b=2*i+1-a
+        a=i+(keep ? retained[i] : modes[i]); b=2*i+1-a
         if (rate[a]+0 <= 0 || rate[b]+0 <= 0) exit 1
         printf "pair=%d base_tps=%s fast_tps=%s ratio=%.4f base_major=%s fast_major=%s\n", int((i-1)/2), rate[a], rate[b], rate[b]/rate[a], (a in faults ? faults[a] : "unknown"), (b in faults ? faults[b] : "unknown")
     }

@@ -5967,3 +5967,40 @@ Aは2〜5位置の分割のみ。Bは6位置にも適用。両入力の各9回�
 variableの6位置は同一Expertをまとめると論理重み量が42.67 GBから26.32 GBになる。
 この共有はAでもBでも実施済み。DRAMの実測転送量ではない。
 追加の行分割でMacの速度改善は見られなかった。AMD 32コアでは未測定。
+
+### 履歴上限の直後に追加する候補の条件付き確率
+
+`QROX_MTP_CHAIN_PROBE=1` で履歴上限を越えるとき、追加した最初の候補だけ
+`QROX_MTP_PROBE_KEEP_PCT`（既定0、1〜100で有効）で絞る。
+累積確率が直前の累積確率 × 指定割合を下回れば、そこで下書きを打ち切り、
+その候補を本体の検証対象から外す。候補を計算する費用は掛かる。
+通常の累積確率条件と本体のgreedy検証は維持する。
+
+M1 ProのUD-Q6_K実モデル、単独生成64トークン。履歴上限を越える条件は
+両群とも90%。Aは追加条件なし、Bは85%。各群1回暖機後にABBA。
+採択/検証の分母は本体へ渡した下書き数。速度は実行順の各ペアをA→Bで表示。
+
+| 入力 | 採択/検証 A→B | 1組目 tok/s | 2組目 tok/s |
+| --- | --- | --- | --- |
+| story | 31/36 → 31/36 | 26.407 → 23.922 | 25.529 → 25.578 |
+| variable | 52/52 → 52/52 | 37.321 → 37.232 | 36.644 → 37.451 |
+| bakery（内部比較） | 18/47 → 19/47 | 17.909 → 19.510 | 19.155 → 19.442 |
+| library（内部比較） | 19/42 → 19/39 | 18.262 → 20.372 | 20.031 → 20.402 |
+
+storyとvariableの全6回で標準llama.cppの保存済み64 IDと一致。
+bakeryとlibraryの全6回でqrox逐次版の64 IDと一致。標準版とは従来から
+それぞれ6個目と5個目で分岐する。内部比較の1組目はdecodeのmajor faultが
+156→1、857→0で速度差をそのまま採用できない。両群0の2組目では
+libraryの下書き134.23→134.06 ms、本体2166.11→2138.49 ms、
+復元22.47→17.86 ms。標準版と一致した2例では一貫した速度向上がなく既定は無効。
+AMDの速度は未測定。
+
+```bash
+for p in story variable; do
+    f=profiles/m1-qwen4/$p
+    QROX_THREADS=6 QROX_COMPARE_CHAIN_PROBE=1 QROX_COMPARE_PROBE_PCT=90 \
+    QROX_COMPARE_PROBE_KEEP_PCT=85 QROX_GDN_INPUT_PAIR=1 QROX_GDN_REUSE_PAIR=1 \
+    QROX_MIX_RMS_LANES=0 QROX_GDN_BORROW_Z=1 \
+    bash benches/mtp_chain.sh "$model" "$f.ids" "$f-q6-greedy.ids"
+done
+```
