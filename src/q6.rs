@@ -178,7 +178,14 @@ fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool, const GFNI: b
                     // centered dot fit i16 even for a block of -128 inputs.
                     pair = _mm512_sub_epi16(pair, corrections.unwrap()[i][h]);
                 }
-                sum[i] = _mm512_dpwssd_epi32(sum[i], pair, sc);
+                // For one input, overlap the upper half with bias + lower
+                // half. Both products and the total fit i32 (even the raw
+                // 256 * 63 * 128 * 128 bound is below 2^31).
+                sum[i] = if EARLY && N == 1 && h == 1 {
+                    _mm512_add_epi32(sum[i], _mm512_madd_epi16(pair, sc))
+                } else {
+                    _mm512_dpwssd_epi32(sum[i], pair, sc)
+                };
             }
         }
         if !EARLY && C == 0 && corrections.is_some() {
@@ -519,17 +526,17 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
 /// Single activation. Prepack 16-bit zero-point corrections
 /// into two vectors, then expand scales with lane-local shuffles.
 pub fn matvec_gfni_packed<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
-    stream_layout::<K, false, false, 0, 2, 64, true, true>(w, x, y)
+    stream_layout::<K, false, false, 0, 2, 64, true, true, false>(w, x, y)
 }
 
 /// Used only when the caller confirms GFNI and AVX-512 support.
 pub fn matvec_gfni_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
-    stream_layout::<2, false, false, 4, 4, 64, false, true>(w, x, y)
+    stream_layout::<2, false, false, 4, 4, 64, false, true, false>(w, x, y)
 }
 
 /// Expand signed scales in each 128-bit lane for single-column down.
 pub fn matvec_shuffle_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
-    stream_layout::<2, false, false, 0, 4, 64, true, false>(w, x, y)
+    stream_layout::<2, false, false, 0, 4, 64, true, false, false>(w, x, y)
 }
 
 /// Request one line in four, four two-row groups ahead for down.
@@ -565,7 +572,7 @@ fn matvec_blocks4_impl<
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
-    stream_layout::<K, ALIGNED, GROUP, PF, C, STRIDE, false, false>(w, x, y)
+    stream_layout::<K, ALIGNED, GROUP, PF, C, STRIDE, false, false, false>(w, x, y)
 }
 fn stream_layout<
     const K: usize,
@@ -576,6 +583,7 @@ fn stream_layout<
     const STRIDE: usize,
     const SHUFFLE: bool,
     const GFNI: bool,
+    const EARLY: bool,
 >(
     w: &[u8],
     x: &[Input; K],
@@ -625,7 +633,7 @@ fn stream_layout<
                 let parts = core::array::from_fn::<_, 4, _>(|i| {
                     let k = (4 * g + i) % K;
                     let q = aligned.as_ref().map_or(&x[k].q, |a| &a.0[k]);
-                    dot_layout::<1, C, SHUFFLE, GFNI, false>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0
+                    dot_layout::<1, C, SHUFFLE, GFNI, EARLY>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0
                         [0]
                 });
                 let v = crate::q45::fold_columns(parts);
@@ -702,7 +710,7 @@ fn blocks4_matches_single() {
             assert!(matvec_stream(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
-            assert!(stream_layout::<K, false, false, 0, 4, 64, false, true>(
+            assert!(stream_layout::<K, false, false, 0, 4, 64, false, true, false>(
                 data,
                 &x,
                 &mut actual[..n]
@@ -721,6 +729,14 @@ fn blocks4_matches_single() {
             assert!(matvec_blocks4_scales(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
+            for f in [
+                stream_layout::<K, false, false, 0, 0, 64, false, false, true>,
+                stream_layout::<K, false, false, 0, 0, 64, false, true, true>,
+            ] {
+                assert!(f(data, &x, &mut actual[..n]));
+                assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+                actual.fill(0.);
+            }
             assert!(matvec_gfni_packed(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
@@ -1829,7 +1845,7 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 21] = [
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 24] = [
             matvec_blocks4_impl::<K, false, false, 0, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 1, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 2, 4, 64>,
@@ -1843,7 +1859,7 @@ fn profile_q6_stream() {
             matvec_blocks4_impl::<K, false, false, 2, 4, 256>,
             matvec_blocks4_impl::<K, false, false, 6, 4, 256>,
             matvec_blocks4_impl::<K, false, false, 4, 4, 512>,
-            stream_layout::<K, false, false, 0, 4, 64, true, false>,
+            stream_layout::<K, false, false, 0, 4, 64, true, false, false>,
             |w, x, y| unsafe {
                 crate::expert::qrox_rust_expert(
                     w.as_ptr(),
@@ -1857,11 +1873,14 @@ fn profile_q6_stream() {
             |w, x, y| unsafe {
                 crate::expert::qrox_q6_panel(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), y.len(), K)
             },
-            stream_layout::<K, false, false, 0, 4, 64, false, true>,
-            stream_layout::<K, false, false, 4, 4, 64, false, true>,
-            stream_layout::<K, false, false, 0, 2, 64, false, true>,
+            stream_layout::<K, false, false, 0, 4, 64, false, true, false>,
+            stream_layout::<K, false, false, 4, 4, 64, false, true, false>,
+            stream_layout::<K, false, false, 0, 2, 64, false, true, false>,
             matvec_gfni_packed::<K>,
-            stream_layout::<K, false, false, 4, 2, 64, true, true>,
+            stream_layout::<K, false, false, 4, 2, 64, true, true, false>,
+            stream_layout::<K, false, false, 0, 0, 64, false, false, true>,
+            stream_layout::<K, false, false, 0, 0, 64, false, true, false>,
+            stream_layout::<K, false, false, 0, 0, 64, false, true, true>,
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1876,7 +1895,7 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 21];
+            let mut times = [[0u128; 15]; 24];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1900,7 +1919,7 @@ fn profile_q6_stream() {
                 a[7]
             });
             std::println!(
-                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4 ns={med:?}"
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4,split,gfni_late,gfni_split ns={med:?}"
             );
         }
     }
