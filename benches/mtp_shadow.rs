@@ -316,6 +316,26 @@ fn recycle_cost(trace: &[Recycle], mode: usize) -> (usize, usize) {
     (passes, rows)
 }
 
+// Count every possible start independently, including overlapping windows.
+// The fourth prediction is paid even when both extra rows are discarded.
+fn weak_third(rows: &[Row], child_floor: f32) -> (usize, [usize; 3]) {
+    let mut probes = 0;
+    let mut extra_hits = [0; 3];
+    for row in rows {
+        let [_, pair, third, fourth, ..] = row.prefix.as_slice() else {
+            continue;
+        };
+        if *pair < 0.95 || !(0.20..0.75).contains(third) {
+            continue;
+        }
+        probes += 1;
+        if *fourth >= child_floor * third {
+            extra_hits[row.hits.saturating_sub(2).min(2)] += 1;
+        }
+    }
+    (probes, extra_hits)
+}
+
 fn main() {
     let mut recycled = vec![];
     let mut probes = vec![];
@@ -352,6 +372,12 @@ fn main() {
     }
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.prefix.len(), 5.min(rows.len() - i));
+    }
+    for pct in [0, 85, 95, 99] {
+        let (probes, [zero, one, two]) = weak_third(&rows, pct as f32 / 100.);
+        println!(
+            "weak_third_all_starts child_pct={pct} probes={probes} extra_hits=[{zero},{one},{two}]"
+        );
     }
     for width in [2, 4, 8, 128] {
         let recovered = rows
@@ -458,6 +484,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_filter_charges_failed_probes_and_caps_at_four() {
+        let row = |hits, prefix| Row {
+            hits,
+            rank: 0,
+            prefix,
+        };
+        let rows = [
+            row(0, vec![1., 0.95, 0.20, 0.19]),
+            row(2, vec![1., 0.97, 0.50, 0.40]),
+            row(3, vec![1., 0.97, 0.50, 0.49]),
+            row(5, vec![1., 0.97, 0.50, 0.49, 0.47]),
+            row(4, vec![1., 0.97, 0.75, 0.74]),
+            row(3, vec![1., 0.97, 0.50]),
+        ];
+        assert_eq!(weak_third(&rows, 0.), (4, [2, 1, 1]));
+        assert_eq!(weak_third(&rows, 0.95), (4, [1, 1, 1]));
+    }
 
     #[test]
     fn recycle_counts_only_visited_parents() {
