@@ -190,9 +190,7 @@ mtp_expert_traffic_calls=4",
     );
 }
 
-#[test]
-#[ignore = "requires QROX_TARGET_SHARDS and QROX_MTP_READ_LOGS"]
-fn profile_mtp_reads() {
+fn target_groups() -> [u64; 6] {
     let mut groups = [0u64; 6];
     for path in env::split_paths(&env::var_os("QROX_TARGET_SHARDS").unwrap()) {
         let idx = Index::scan(&mut BufReader::new(fs::File::open(path).unwrap())).unwrap();
@@ -201,6 +199,13 @@ fn profile_mtp_reads() {
         }
     }
     assert!(groups.iter().all(|&n| n > 0));
+    groups
+}
+
+#[test]
+#[ignore = "requires QROX_TARGET_SHARDS and QROX_MTP_READ_LOGS"]
+fn profile_mtp_reads() {
+    let groups = target_groups();
     for path in env::split_paths(&env::var_os("QROX_MTP_READ_LOGS").unwrap()) {
         let log = fs::read_to_string(&path).unwrap();
         if env::var_os("QROX_MTP_READ_ROUNDS").is_none() {
@@ -285,4 +290,207 @@ mtp_coarse_columns=2 rescored_rows=4 full_scans=0"
 #[should_panic(expected = "multiple mtp_committed=")]
 fn read_budget_rejects_mixed_runs() {
     row("mtp_committed=3\nmtp_committed=4", "mtp_committed=");
+}
+
+// Decode positions, excluding the token returned by prefill. Compare whole
+// observed verifications only: a rejected suffix still costs its full union.
+// This oracle may cross policy histories and is never used to generate tokens.
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    width: usize,
+    kept: usize,
+    bytes: u64,
+    discarded: u64,
+}
+
+fn observed_edges(run: &str, fixed: u64, serial: u64) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    let mut pending = None;
+    let mut skipped = 0;
+    for line in run.lines() {
+        if line.starts_with("mtp_routes=") {
+            assert!(pending.is_none(), "missing score after verification");
+            let width = number(line, "mtp_routes") as usize;
+            assert!((2..=6).contains(&width));
+            pending = Some(Edge {
+                width,
+                kept: number(line, "kept") as usize,
+                bytes: fixed + number(line, "unique_bytes"),
+                discarded: number(line, "discarded_bytes"),
+            });
+        } else if line.starts_with("mtp_first_score=") {
+            let edge = match number(line, "bypass") {
+                0 => pending.take().expect("missing verification"),
+                1 => {
+                    assert!(pending.is_none());
+                    skipped += 1;
+                    Edge {
+                        width: 1,
+                        kept: 1,
+                        bytes: serial,
+                        discarded: 0,
+                    }
+                }
+                _ => panic!("invalid bypass"),
+            };
+            assert_eq!(edge.kept as u64, number(line, "committed"));
+            edges.push(edge);
+        }
+    }
+    assert!(pending.is_none());
+    assert_eq!(
+        skipped,
+        number(row(run, "mtp_first_bypassed="), "mtp_first_bypassed")
+    );
+    assert_eq!(
+        edges.len() as u64,
+        number(row(run, "mtp_calls="), "mtp_calls")
+    );
+    if scalar_steps(run) > skipped {
+        edges.push(Edge {
+            width: 1,
+            kept: 1,
+            bytes: serial,
+            discarded: 0,
+        });
+    }
+    edges
+}
+
+// Scalar at any position is legal. Never infer acceptance of a wider draft
+// or assume the target only accessed experts for the committed prefix.
+fn min_path(
+    options: &[Vec<Edge>],
+    serial: u64,
+    free_rejections: bool,
+    max_width: usize,
+) -> (u64, usize) {
+    let mut costs = vec![(0, 0); options.len() + 1];
+    for i in (0..options.len()).rev() {
+        let (tail, n) = costs[i + 1];
+        costs[i] = (serial + tail, n + 1);
+        for e in &options[i] {
+            if e.width > max_width {
+                continue;
+            }
+            assert!((1..=e.width).contains(&e.kept));
+            let (tail, n) = costs[i + e.kept];
+            let cost = if free_rejections {
+                e.bytes - e.discarded
+            } else {
+                e.bytes
+            };
+            costs[i] = costs[i].min((cost + tail, n + 1));
+        }
+    }
+    costs[0]
+}
+
+#[test]
+fn observed_path_charges_suffix_and_respects_starts() {
+    let pair = Edge {
+        width: 3,
+        kept: 2,
+        bytes: 140,
+        discarded: 25,
+    };
+    let triple = Edge {
+        width: 3,
+        kept: 3,
+        bytes: 165,
+        discarded: 0,
+    };
+    let options = [vec![pair], vec![triple], vec![pair], vec![]];
+    assert_eq!(min_path(&options, 100, false, 2), (400, 4));
+    assert_eq!(min_path(&options, 100, false, 3), (265, 2));
+    assert_eq!(min_path(&options, 100, true, 3), (230, 2));
+}
+
+#[test]
+fn observed_bypass_and_terminal_are_separate_steps() {
+    let edges = observed_edges(
+        "threads=1 batch=1 predicted=5
+mtp_committed=2
+mtp_first_bypassed=1
+mtp_calls=2
+mtp_expert_traffic_calls=1
+mtp_routes=3 kept=2 unique_bytes=75 discarded_bytes=10
+mtp_first_score=0.7 bypass=0 committed=2
+mtp_first_score=0.1 bypass=1 committed=1",
+        60,
+        100,
+    );
+    assert_eq!(
+        edges.iter().map(|e| (e.kept, e.bytes)).collect::<Vec<_>>(),
+        [(2, 135), (1, 100), (1, 100)]
+    );
+}
+
+#[test]
+#[should_panic(expected = "missing verification")]
+fn reject_unpaired_score() {
+    observed_edges("mtp_first_score=0.9 bypass=0 committed=2", 60, 100);
+}
+
+#[test]
+#[ignore]
+fn profile_observed_paths() {
+    let groups = target_groups();
+    let fixed = groups[..5].iter().sum::<u64>();
+    let serial = fixed + groups[5] / 256 * 8;
+    let reference = fs::read_to_string(env::var_os("QROX_MTP_REFERENCE").unwrap()).unwrap();
+    let ids: Vec<u64> = reference
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(ids.len() > 1);
+    let mut options = vec![Vec::new(); ids.len() - 1];
+    let mut prompt = None;
+    let mut best = u64::MAX;
+    let mut runs = 0;
+    for path in env::split_paths(&env::var_os("QROX_MTP_READ_LOGS").unwrap()) {
+        let log = fs::read_to_string(&path).unwrap();
+        let pack = row(&log, "mtp_coarse_pack_ms=");
+        let mut rounds = 0;
+        for run in log.split("\nmtp_draft=").skip(1) {
+            let timing = row(run, "threads=");
+            let len = number(timing, "prompt");
+            assert_eq!(*prompt.get_or_insert(len), len);
+            assert_eq!(number(timing, "predicted") as usize, ids.len());
+            assert_eq!(row(run, "seq=0 ids="), format!("seq=0 ids={ids:?}"));
+            let r = measure(&format!("{pack}\n{}", run.replace(pack, "")), groups);
+            let edges = observed_edges(run, fixed, serial);
+            let mut pos = 0;
+            let mut bytes = 0;
+            for e in edges {
+                options[pos].push(e);
+                pos += e.kept;
+                bytes += e.bytes;
+            }
+            assert_eq!(pos, options.len());
+            assert_eq!(bytes, r.fixed + r.experts + scalar_steps(run) * serial);
+            if bytes < best {
+                best = bytes;
+                eprintln!(
+                    "best={} round={} bytes={bytes} discarded={} draft_head={}",
+                    path.display(),
+                    rounds + 1,
+                    r.rejected,
+                    r.draft_head
+                );
+            }
+            rounds += 1;
+        }
+        assert!(rounds > 0);
+        runs += rounds;
+    }
+    assert!(runs > 0);
+    for width in 1..=6 {
+        let (bytes, passes) = min_path(&options, serial, false, width);
+        eprintln!("width={width} bytes={bytes} passes={passes}");
+    }
+    let mixed = min_path(&options, serial, false, 6);
+    let ideal = min_path(&options, serial, true, 6);
+    assert!(ideal.0 <= mixed.0 && mixed.0 <= best);
+    eprintln!("runs={runs} decode={} serial={} best={best} mixed={} passes={} free_rejections={} ideal_passes={}",options.len(),options.len() as u64*serial,mixed.0,mixed.1,ideal.0,ideal.1);
 }
