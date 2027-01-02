@@ -54,6 +54,8 @@ jobs:
             if [[ "${{ inputs.shared_pairs }}" == true ]]; then
               cargo test --locked --release --lib profile_shared_pairs -- --ignored --nocapture | tee pairs.log
               test "$(grep -c 'shared_pairs blocks=' pairs.log)" -eq 12
+              cargo test --locked --bin qrox shared_short_panels_after_release | tee release.log
+              grep -q 'shared_short_panels_after_release ... ok' release.log
               exit 0
             fi
             cargo test --locked --release --lib short_reductions -- --include-ignored --nocapture --test-threads=1 | tee short.log

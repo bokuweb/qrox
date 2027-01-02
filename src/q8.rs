@@ -3076,8 +3076,17 @@ impl<const B: usize> Panel16<B> {
 
     /// Score two to five live positions from a resident 16-row panel.
     pub fn score_prefix<const N: usize>(&self, x: &[[Single; N]; B], out: &mut [[f32; N]; 16]) {
-        // Only the 4096-input projections consistently gained on EPYC.
-        if B == 128 && matches!(N, 3 | 4) {
+        // Shared expert gate/up and down use 64 and 16 blocks respectively.
+        if N == 2 && matches!(B, 16 | 64) {
+            self.score2_full(
+                x.as_flattened().as_chunks::<2>().0.try_into().unwrap(),
+                out.as_flattened_mut()
+                    .as_chunks_mut::<2>()
+                    .0
+                    .try_into()
+                    .unwrap(),
+            )
+        } else if B == 128 && matches!(N, 3 | 4) {
             self.score_short::<N, true>(x, out)
         } else {
             self.score_short::<N, false>(x, out)
@@ -3783,9 +3792,13 @@ mod panel_reduce {
                     };
                 }
                 match m {
-                    0 => run!(score_prefix),
+                    0 => {
+                        for (p, y) in black_box(&panels).iter().zip(&mut actual) {
+                            p.score2_impl::<false>(&x, y);
+                        }
+                    }
                     1 => run!(score2),
-                    2 => run!(score2_full),
+                    2 => run!(score_prefix),
                     _ => run!(score2_lane),
                 }
                 black_box(&actual);

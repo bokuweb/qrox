@@ -487,6 +487,40 @@ pub(super) fn synthetic_shared() -> Shared {
         router: (0..2048).map(|i| (i % 7) as f32 * 0.005).collect(),
     }
 }
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+fn shared_short_panels_after_release() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let mut w = synthetic_shared();
+        let xs: [_; 5] = std::array::from_fn(super::gdn::sample);
+        let project = |w: &Shared, n| w.tail(&xs.each_ref()[..n]).unwrap();
+        let reference: Vec<_> = (2..=5).map(|n| project(&w, n)).collect();
+        let (_, released) = w.configure_panels(true, true);
+        assert_eq!(released, 3 * 512 * 64 * 34);
+        for (n, expected) in (2..=5).zip(reference) {
+            let actual = project(&w, n);
+            assert_eq!(actual.len(), n);
+            for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits(), "width {n}");
+            }
+        }
+    });
+}
+
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn batched_shared_expert_matches_six_independent_projections() {
