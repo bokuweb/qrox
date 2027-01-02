@@ -7509,3 +7509,39 @@ QROX_Q6_GFNI_GATE=1、QROX_Q6_GFNI_SEED=1、QROX_Q6_GFNI_DOWN=1。
 
 差はそれぞれ+0.43%、+1.24%。試行間の変動があるため既定値は維持。
 比較対象はqrox内の既存経路。実モデル、c8a、標準llama.cpp比は未測定。
+
+### 連続採択がないときのMTP下書き延長
+
+QROX_MTP_RUN_CAP=1 と QROX_MTP_PROBE_PCT=98 を併用すると、
+連続採択が4個に届く前でも先頭2個の累積スコアが0.98以上なら
+3個目以降を試せる。既存の延長条件も満たす必要がある。
+スコアは下書き側の推定値。本体の検証は全候補に行う。既定は無効。
+
+M1 Pro、実モデル UD-Q6_K、4スレッド。設定ごとに暖機1回後ABBA順に比較。
+Aは通常の最大5個、Bは上記の可変上限。各入力6回とも標準版greedy先頭24 IDと一致。
+表は1回分。初回出力、下書きを使わない位置は本体検証回数に含めない。
+
+|入力|設定|検証回数|提案|採択|棄却|
+|---|---|---:|---:|---:|---:|
+|story 9入力|A|8|15|10|5|
+|story 9入力|B|9|14|10|4|
+|variable 97入力|A|4|19|19|0|
+|variable 97入力|B|4|19|19|0|
+
+storyでは3個提案して全棄却する回が消えたが、検証は1回増えた。
+variableでは両方とも5個全採択が3回、4個全採択が1回。
+計測4回のdecode中major faultはstoryで407〜52524、variableで106060〜299932。
+速度比較には使えない。c8aでの改善は未確認。
+
+```sh
+for sample in story variable; do
+  p=profiles/m1-qwen4/$sample
+  xargs <"$p-q6-greedy.ids" | cut -d' ' -f1-24 >"build/$sample-probe.ids"
+  QROX_THREADS=4 QROX_Q8_EVEN=1 QROX_MTP_LIVE_RUN=1 QROX_COMPARE_CAP=probe \
+    bash benches/mtp_policy.sh "$model" "$p.ids" "build/$sample-probe.ids" 70,70,45
+done
+```
+
+QROX_DRAFT_TRACE=1 の mtp_match は提案数と採択数別の集計。
+提案、本体検証、logits、復元はその組み合わせの呼び出し全体の時間。
+棄却位置だけの限界費用は示さない。計27組の深さ別集計と照合した。
