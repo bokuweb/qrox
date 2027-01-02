@@ -6370,3 +6370,23 @@ A で保持する長さに戻す。両方式を1回ずつ暖機後、ABBA順で�
 RUSTFLAGS='-C target-cpu=native' cargo test --release --locked --bin qrox profile_live_router_tiles -- --ignored --nocapture
 QROX_ROUTER_PAIR=1 QROX_COMPARE_MTP_ROUTER=1 QROX_THREADS=4 bash benches/mtp_depth.sh "$model" "$prompt"
 ```
+
+### Q6 単独位置の GFNI とゼロ点補正
+
+[合成測定](https://github.com/bokuweb/qrox/actions/runs/53234026899)
+は Xeon 6975P-C、1 スレッド。q6-stream.yml の kernel_only=true で再現できる。
+同じスケール展開で、積和後に 16 ビットで補正する方式と、4 本の VNNI
+累積値を補正値で初期化する方式を比較した。両方とも 4 タイル先を先読み。
+各方式 128 行列で参照出力と全ビット一致。下表は 128 回の射影の平均時間を
+15 回測った中央値で、単位は ns/行列。
+
+|射影|行列数|既存 gfni_packed_shuffle_pf4|新規 gfni_seed_shuffle_pf4|
+|---|---:|---:|---:|
+|down|1|18124|17024|
+|down|128|32192|33042|
+|gate/up 片方|1|19847|20079|
+|gate/up 片方|128|34912|36754|
+
+down で同じ行列を反復した場合だけ短縮。128 行列を巡回すると down は
+2.6%、gate/up は 5.3% 時間が増えた。新方式は比較テスト内に限定する。
+AMD の実モデル生成速度はこの測定から推定しない。
