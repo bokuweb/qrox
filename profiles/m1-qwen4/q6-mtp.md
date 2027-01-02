@@ -5797,3 +5797,35 @@ AMD 実モデル比較用のコマンド。native VNNI ビルドで、暖機後 
 ```bash
 QROX_THREADS=32 bash benches/mtp_head_six.sh "$model" shared-short
 ```
+
+### Routed Q6 down の出力を直接書く試験
+
+`QROX_MTP_DIRECT_GROUP=1` は `QROX_MTP_GROUP_SPLIT=4` の通常グループで
+同じ Expert を使う 2〜6 行の出力を、それぞれ最終バッファの 512 要素ずつに
+直接書く。専用ペア経路、centered や tuned triple が選ばれた場合は既存の
+計算を維持する。`mtp_direct_rows` は実行した出力行数で、
+`avoided_copy_bytes` は省いたコピーのペイロード。DRAM 帯域の測定値ではない。
+
+M1 Pro、6 CPU スレッド、実モデル、64 ID、暖機 1 回と ABBA BAAB の各 4 回の
+中央値。5db7250 時点の同一バイナリで全 18 回がそれぞれの標準 greedy ID と一致。
+計測はプロファイル有効、最初のトークンを除く。暖機後も少数の major fault があった。
+
+|入力|従来 tok/s|直接 tok/s|本体検証 ms 従来 / 直接|下書き ms 従来 / 直接|復元 ms 従来 / 直接|
+|---|---:|---:|---:|---:|---:|
+|story|26.19|25.52|1786.76 / 1824.55|100.42 / 95.19|5.85 / 6.98|
+|variable|34.38|34.72|1579.15 / 1556.37|102.05 / 104.39|0.46 / 0.57|
+
+story は MTP 33 回で各深さの採択数 24/4/1/0/0、variable は 13 回で
+13/10/9/9/9。速度差は方向が揃わず既定では無効。AMD や llama.cpp 比の数値ではない。
+AMD での再測定では実際に直接書いた行数と全回の ID 一致を検査する。
+
+```bash
+QROX_THREADS=32 bash benches/mtp_direct_group.sh "$model"
+```
+
+カウンタ追加後に上記スクリプトを 6 スレッドで再実行。全 18 回が標準の
+64 ID と一致した。直接書き込みは各 4 回で同数。story は 10,641 行
+（87,171,072 bytes）で 25.93 → 24.41 tok/s、variable は 957 行
+（7,839,744 bytes）で 35.30 → 34.55 tok/s。省いた出力コピーだけでは
+実効速度を改善できなかった。入力の検証幅と同一 Expert の処理行数は異なり、
+このカウンタは通常グループの直接書き込みを通った行だけを数える。

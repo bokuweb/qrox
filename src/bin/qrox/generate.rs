@@ -2175,6 +2175,7 @@ pub fn run(
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_QUEUE_LOCAL.set(queue_local);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
+            crate::moe::DIRECT_ROWS.set(0);
             crate::moe::LIVE_DIRECT_GROUP.set(direct_group);
             crate::moe::LIVE_STAGE_DOWN.set(stage_down);
             crate::moe::LIVE_LOCAL_PAIR.set(local_pair);
@@ -3051,6 +3052,10 @@ pub fn run(
             }
             println!("mtp_stack_pair={stack_pair}");
             println!("mtp_direct_group={direct_group}");
+            if direct_group {
+                let rows: usize = pool.broadcast(|_| crate::moe::DIRECT_ROWS.take()).iter().sum();
+                println!("mtp_direct_rows={rows} avoided_copy_bytes={}", rows * 2048 * 4);
+            }
             println!("mtp_stage_down={stage_down}");
             println!("mtp_local_pair={local_pair}");
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);

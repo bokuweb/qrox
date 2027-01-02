@@ -606,6 +606,7 @@ thread_local! {
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static LIVE_LOCAL_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static DIRECT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_DIRECT_GROUP: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STAGE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1213,6 +1214,7 @@ fn direct_down<const N: usize>(down: &Matrix, h: &[[Input; 2]], out: &mut [[f32;
     use rayon::prelude::*;
     let h: &[_; N] = h.try_into().unwrap();
     let out: &mut [[f32; 2048]; N] = out.try_into().unwrap();
+    DIRECT_ROWS.set(DIRECT_ROWS.get() + N);
     // Give each worker disjoint columns of every destination, keeping the
     // same weight traversal and reduction order as the contiguous kernel.
     let mut chunks = out.each_mut().map(|row| row.chunks_exact_mut(512));
@@ -3291,6 +3293,7 @@ fn direct_group_matches_staged_down() {
         pool.install(|| quarter_group(&weights, &inputs[..n], &mut expected, false));
         pool.broadcast(|_| LIVE_DIRECT_GROUP.set(true));
         pool.install(|| quarter_group(&weights, &inputs[..n], &mut actual, false));
+        assert_eq!(pool.broadcast(|_| DIRECT_ROWS.take()).iter().sum::<usize>(), n);
         assert!(actual.as_flattened().iter().zip(expected.as_flattened())
             .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()), "width {n}");
     }
