@@ -2,6 +2,10 @@ name: Q8 six-column scheduling
 on:
   workflow_dispatch:
     inputs:
+      short_reduce:
+        description: Compare three and four column Q8 reductions
+        type: boolean
+        default: false
       mtp5:
         description: Compare four and five column Expert groups on recorded MTP routes
         type: boolean
@@ -37,6 +41,16 @@ jobs:
       - name: Compare row tile ownership
         run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.short_reduce }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::warning::AVX-512 VNNI unavailable, no measurements"
+              exit 0
+            fi
+            export RUSTFLAGS="-C target-cpu=native"
+            cargo test --locked --release --lib short_reductions -- --include-ignored --nocapture --test-threads=1 | tee short.log
+            test "$(grep -c 'panel_short .*panels=\(768\|128\) ' short.log)" -eq 12
+            exit 0
+          fi
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.mtp5 }}" == true ]]; then
             ./build.sh --verify-only

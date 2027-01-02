@@ -3034,7 +3034,12 @@ impl<const B: usize> Panel16<B> {
                 two(four(&cols[0], r + 2), four(&cols[1], r + 2))
             } else {
                 let c = four(&cols[2], r);
-                two(c, c)
+                let d = if cols.len() == 4 {
+                    four(&cols[3], r)
+                } else {
+                    c
+                };
+                two(c, d)
             };
             _mm512_add_ps(
                 _mm512_shuffle_ps::<0x88>(a, b),
@@ -3086,7 +3091,11 @@ impl<const B: usize> Panel16<B> {
             ($n:literal, $method:ident) => {
                 self.$method(
                     x.as_flattened().as_chunks::<$n>().0.try_into().unwrap(),
-                    out.as_flattened_mut().as_chunks_mut::<$n>().0.try_into().unwrap(),
+                    out.as_flattened_mut()
+                        .as_chunks_mut::<$n>()
+                        .0
+                        .try_into()
+                        .unwrap(),
                 )
             };
         }
@@ -3225,7 +3234,7 @@ impl<const B: usize> Panel16<B> {
         const {
             assert!(
                 matches!((N, PAIRS, C), (6, 2, 6) | (6, 4, 6) | (6, 4, 3))
-                    || (N >= 3 && N <= 5 && PAIRS == 4 && C == N && !WIDE)
+                    || (N >= 3 && N <= 5 && PAIRS == 4 && C == N && (!WIDE || N < 5))
                     || (N == 5 && PAIRS == 2 && C == 5 && !WIDE)
                     || (N == 2 && PAIRS == 4 && C == 2)
             );
@@ -3277,6 +3286,27 @@ impl<const B: usize> Panel16<B> {
                     }
                     if start + K < B {
                         partial[tile] = acc;
+                        continue;
+                    }
+                    if WIDE && matches!(N, 3 | 4) {
+                        // Each lane contains the columns of one row. Drop the
+                        // duplicate last column without touching the next row.
+                        for r in 0..2 {
+                            let sums = Self::reduce_columns::<PAIRS, false>(&acc, 2 * r);
+                            let dst = out[2 * base + 4 * r..][..4].as_flattened_mut();
+                            if N == 3 {
+                                let order = _mm512_setr_epi32(
+                                    0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0,
+                                );
+                                _mm512_mask_storeu_ps(
+                                    dst.as_mut_ptr(),
+                                    0xfff,
+                                    _mm512_permutexvar_ps(order, sums),
+                                );
+                            } else {
+                                _mm512_storeu_ps(dst.as_mut_ptr(), sums);
+                            }
+                        }
                         continue;
                     }
                     if N == 2 && WIDE {
@@ -3701,6 +3731,74 @@ mod panel_reduce {
             (v[9] + v[10]) / 2
         });
         std::println!("panel_two old_wide_ns={ns:?}");
+    }
+
+    fn short<const B: usize, const N: usize>(count: usize) {
+        let panels: Vec<_> = (0..count)
+            .map(|p| {
+                Panel16::<B>::pack(
+                    &(0..(16 * B))
+                        .map(|k| block((16 * B) * p + k))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let input = core::array::from_fn(|i| {
+            core::array::from_fn(|c| Single::pack(&block(i + 69 * c + 71)))
+        });
+        let mut times: [Vec<_>; 2] = Default::default();
+        let mut a = std::vec![[[0.;N];16];panels.len()];
+        let mut b = a.clone();
+        for rep in 0..24 {
+            for m in [rep % 2, 1 - rep % 2] {
+                let dst = if m == 0 { &mut a } else { &mut b };
+                let start = Instant::now();
+                for (p, y) in black_box(&panels).iter().zip(dst.iter_mut()) {
+                    if m == 0 {
+                        p.score_prefix(&input, y)
+                    } else {
+                        p.score_kernel::<N, 4, B, N, true>(
+                            |k, c| {
+                                let v = &input[k][c];
+                                (&v.values, &v.correction, v.scale)
+                            },
+                            y,
+                        )
+                    }
+                }
+                black_box(dst);
+                if rep >= 4 {
+                    times[m].push(start.elapsed().as_nanos());
+                }
+            }
+            for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
+                assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
+            }
+        }
+        let ns = times.map(|mut v| {
+            v.sort_unstable();
+            (v[9] + v[10]) / 2
+        });
+        std::println!("panel_short blocks={B} cols={N} panels={count} old_wide_ns={ns:?}");
+    }
+
+    #[test]
+    fn short_reductions_match() {
+        short::<64, 3>(3);
+        short::<64, 4>(3);
+        short::<128, 3>(3);
+        short::<128, 4>(3);
+    }
+
+    #[test]
+    #[ignore = "single-thread short MTP reductions"]
+    fn profile_short_reductions() {
+        for _ in 0..3 {
+            short::<64, 3>(768);
+            short::<64, 4>(768);
+            short::<128, 3>(128);
+            short::<128, 4>(128);
+        }
     }
 
     #[test]
