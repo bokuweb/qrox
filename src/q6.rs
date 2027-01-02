@@ -1781,11 +1781,10 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
                 // Reverse order within each sample
                 // so transient runner load affects both sides of the comparison.
                 let early = std::env::var_os("QROX_PAIR_EARLY").is_some();
-                if early && K != 8 { continue; }
                 let (base, candidate, label) = if std::env::var_os("QROX_PAIR_PACKED_G2").is_some() {
                     (9, 18, "packed_g2")
                 } else if early {
-                    (2, 17, "early")
+                    (if K == 8 { 2 } else { 5 }, 17, "early")
                 } else {
                     (if K == 8 { 2 } else { 5 }, 16, "aligned")
                 };
