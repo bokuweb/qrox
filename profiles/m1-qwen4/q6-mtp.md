@@ -6038,3 +6038,38 @@ QROX_Q6_GFNI_PF4=0,1 を切り替える。QROX_Q6_GFNI_PACKED=1 ならdownも対
 
 分散は+0.03%、集中は−1.42%。既定では先読みを追加しない。
 QROX_COMPARE_GFNI_PF4=1 で benches/mtp_pack_prefix.sh の比較を再現できる。
+
+### 高確信度の先頭候補を棄却した後の検証量
+
+QROX_MTP_PROBE_GUARD=1 は、先頭候補の推定確率が90%以上で外れた後、
+先頭候補を検証する下限を80%、履歴上限を超える下書きの下限を99%に引き上げる。
+既存の下限がさらに高ければそちらを使う。2回連続で先頭候補を採択するか、
+検証位置が不連続になれば解除する。最初に試した一律1候補への制限は
+storyで正解する候補まで削り、31採択が30に減ったため採用しなかった。
+
+Mac実モデル、6スレッド、最大5候補、先頭40%、通常の延長75%、
+履歴上限を超える延長90%、追加候補の条件付き確率85%で比較。
+暖機を含めてABABBAで各64トークン。Aは従来、Bは上記の条件変更。
+
+| 入力 | 採択/検証 A | 採択/検証 B | 参照ID |
+|---|---:|---:|---|
+| story | 31/36 | 31/36 | llama.cpp |
+| variable | 52/52 | 52/52 | llama.cpp |
+| bakery | 19/47 | 19/45 | qrox逐次 |
+| library | 19/39 | 18/37 | qrox逐次 |
+
+bakeryとlibraryは従来から標準版と出力が分岐するため内部比較に限る。
+bakeryの測定1組目はdecode中のmajor faultが411060→826で、
+下書き1663→289 ms、本体29672→5194 ms、復元140→79 msの差を
+変更の効果として扱えない。2組目も復元は43→66 ms。
+標準版と一致する2例で検証量の改善がなく、既定は無効。AMD実機は未計測。
+
+```bash
+for p in story variable; do
+    f=profiles/m1-qwen4/$p
+    QROX_THREADS=6 QROX_COMPARE_CHAIN_PROBE=1 QROX_COMPARE_PROBE_PCT=90 \
+    QROX_COMPARE_PROBE_KEEP_PCT=85 QROX_COMPARE_PROBE_GUARD=1 \
+    QROX_GDN_INPUT_PAIR=1 QROX_GDN_REUSE_PAIR=1 QROX_MIX_RMS_LANES=0 \
+    QROX_GDN_BORROW_Z=1 bash benches/mtp_chain.sh "$model" "$f.ids" "$f-q6-greedy.ids"
+done
+```

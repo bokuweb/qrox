@@ -39,6 +39,7 @@ pub(super) struct ChainGate {
     misses: u8,
     pair: bool,
     confident: bool,
+    overconfident: bool,
 }
 
 impl ChainGate {
@@ -68,6 +69,13 @@ impl ChainGate {
     // Cross the history limit only on a near-certain current prefix.
     pub fn probe(&self, pos: usize, max: usize, mut policy: Confidence) -> (usize, Confidence) {
         let limit = self.limit(pos, max);
+        // A rejected high-mass first token invalidates the entire chain.
+        // Tighten the first-token floor and reserve longer probes for
+        // near-certain prefixes until two hits or a position gap.
+        if self.next == pos && self.overconfident {
+            policy = policy.raise_first(0.80);
+            policy.probe_floor = policy.probe_floor.max(0.99);
+        }
         if limit < max && self.misses == 0 && policy.tail_enabled()
             && policy.second_pct == 0 && !policy.compact_tail
         {
@@ -80,6 +88,11 @@ impl ChainGate {
 
     pub fn observe(&mut self, pos: usize, depth: usize, matched: usize, score: Option<f32>) {
         self.verified(pos, depth, matched);
+        if self.streak >= 2 {
+            self.overconfident = false;
+        } else if depth > 0 && matched == 0 && score.is_some_and(|p| (0.90..=1.).contains(&p)) {
+            self.overconfident = true;
+        }
         self.confident = depth == 1 && matched == 1 && !self.pair
             && score.is_some_and(|p| (0.9999..=1.).contains(&p));
     }
@@ -108,6 +121,29 @@ impl ChainGate {
             }
         }
     }
+}
+
+#[test]
+fn overconfident_probe_recovers_after_two_hits_or_a_gap() {
+    let mut policy = Confidence::new(40, 55, 75, 75).unwrap();
+    policy.set_probe_floor(90);
+    let mut gate = ChainGate::default();
+    gate.observe(0, 3, 0, Some(0.89));
+    assert_eq!(gate.probe(1, 5, policy).1.thresholds(0, 0.92), (false, true));
+    gate.observe(1, 3, 0, Some(0.90));
+    let guarded = gate.probe(2, 5, policy).1;
+    assert_eq!(guarded.thresholds(0, 0.79), (true, false));
+    assert_eq!(guarded.thresholds(0, 0.81), (false, false));
+    assert_eq!(guarded.thresholds(0, 0.92), (false, false));
+    assert_eq!(guarded.thresholds(0, 1.), (false, true));
+    assert!(!gate.probe(3, 5, policy).1.thresholds(0, 0.50).0);
+    gate.observe(2, 1, 1, Some(0.98));
+    assert!(gate.probe(4, 5, policy).1.thresholds(0, 0.50).0);
+    gate.observe(4, 1, 1, Some(0.99));
+    assert!(!gate.probe(6, 5, policy).1.thresholds(0, 0.50).0);
+    gate.observe(6, 1, 0, Some(1.));
+    gate.observe(8, 1, 1, Some(0.97));
+    assert!(!gate.probe(10, 5, policy).1.thresholds(0, 0.50).0);
 }
 
 #[test]

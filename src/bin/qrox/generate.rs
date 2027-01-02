@@ -275,6 +275,7 @@ struct Execution {
     adaptive_mtp: bool,
     mtp_chain_gate: bool,
     mtp_chain_fast: bool,
+    mtp_probe_guard: bool,
     mtp_chain_probe: bool,
     mtp_backoff: bool,
     mtp_flex: bool,
@@ -1409,6 +1410,7 @@ pub fn run(
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let probe_keep = percentages("QROX_MTP_PROBE_KEEP_PCT")?;
     let probe_pct = percentages("QROX_MTP_PROBE_PCT")?;
+    let probe_guard = flags("QROX_MTP_PROBE_GUARD", "0")?;
     let chain_probe = flags("QROX_MTP_CHAIN_PROBE", "0")?;
     let chain_fast = flags("QROX_MTP_CHAIN_FAST", "0")?;
     let chain_gate = flags("QROX_MTP_CHAIN_GATE", "0")?;
@@ -2305,6 +2307,11 @@ pub fn run(
         let mtp_chain_gate = chain_gate[round % chain_gate.len()];
         let mtp_chain_fast = chain_fast[round % chain_fast.len()];
         let mtp_chain_probe = chain_probe[round % chain_probe.len()];
+        let mtp_probe_guard = probe_guard[round % probe_guard.len()];
+        if mtp_probe_guard {
+            if !mtp_chain_probe { return Err(invalid()); }
+            println!("mtp_probe_guard=true");
+        }
         if mtp_chain_probe {
             if !mtp_chain_gate || mtp_chain_fast { return Err(invalid()); }
             println!("mtp_chain_probe=true");
@@ -2452,6 +2459,7 @@ pub fn run(
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_chain_gate,
             mtp_chain_fast,
+            mtp_probe_guard,
             mtp_chain_probe,
             mtp_backoff: backoff,
             mtp_flex,
@@ -9093,7 +9101,7 @@ impl Model {
                                         } else { 0. })
                                         .raise_first(rejection.take_floor(execution.mtp_reject_pct)),
                                     None,
-                                    (trace || track_first || execution.mtp_chain_fast || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
+                                    (trace || track_first || execution.mtp_probe_guard || execution.mtp_chain_fast || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
                                     execution.probe_head.then_some(&mut candidates),
                                     execution.mtp_copy_wide,
                                     |seed| {
@@ -10076,7 +10084,7 @@ impl Model {
                     if !history_extended {
                         rejection.verified(mtp_depth, matched);
                         if execution.mtp_chain_gate {
-                            let score = first_score.filter(|_| execution.mtp_chain_fast).map(|(_, p)| p);
+                            let score = first_score.filter(|_| execution.mtp_chain_fast || execution.mtp_probe_guard).map(|(_, p)| p);
                             chain_gate.observe(pos - width, mtp_depth, matched, score);
                         }
                         if execution.mtp_draft_run {
