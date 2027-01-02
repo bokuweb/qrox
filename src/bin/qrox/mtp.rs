@@ -23,6 +23,7 @@ pub(super) struct Confidence {
     deep: f32,
     extend: f32,
     probe_at: usize,
+    probe_floor: f32,
     pub second_pct: u8,
     pub compact_tail: bool,
 }
@@ -106,6 +107,21 @@ impl ChainGate {
             }
         }
     }
+}
+
+#[test]
+fn probe_floor_only_changes_the_history_boundary() {
+    let mut policy = Confidence::new(40, 55, 75, 75).unwrap();
+    policy.set_probe_floor(90);
+    let mut gate = ChainGate::default();
+    let (_, cold) = gate.probe(0, 5, policy);
+    assert_eq!(cold.thresholds(0, 0.899), (false, false));
+    assert_eq!(cold.thresholds(0, 0.90), (false, true));
+    assert_eq!(cold.thresholds(1, 0.80), (false, true));
+    policy.set_probe_floor(50);
+    assert_eq!(gate.probe(0, 5, policy).1.thresholds(0, 0.74), (false, false));
+    gate.verified(0, 2, 1);
+    assert_eq!(gate.probe(2, 5, policy).0, 1);
 }
 
 #[test]
@@ -786,9 +802,15 @@ impl Confidence {
             deep: keep.max(f32::from(deep) / 100.),
             extend,
             probe_at: 0,
+            probe_floor: 0.9999,
             second_pct: 0,
             compact_tail: false,
         })
+    }
+
+    pub fn set_probe_floor(&mut self, pct: u8) {
+        assert!((1..=100).contains(&pct));
+        self.probe_floor = f32::from(pct) / 100.;
     }
 
     pub fn tail_enabled(self) -> bool {
@@ -822,7 +844,7 @@ impl Confidence {
         } else {
             self.extend.max(self.deep)
         };
-        let next = if self.probe_at == scored + 1 { next.max(0.9999) } else { next };
+        let next = if self.probe_at == scored + 1 { next.max(self.probe_floor) } else { next };
         (prefix < floor, prefix >= next)
     }
 }
