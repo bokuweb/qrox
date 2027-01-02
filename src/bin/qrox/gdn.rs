@@ -649,13 +649,121 @@ fn lane_sum(v: core::arch::x86_64::__m512) -> f32 {
         _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps::<0x55>(c, c)))
     }
 }
+// Reduce two independent rows in the same 8/4/2/1 order as lane_sum.
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[inline(always)]
+fn pair_sum([a, b]: [core::arch::x86_64::__m512; 2]) -> [f32; 2] {
+    use core::arch::x86_64::*;
+    // SAFETY: AVX-512F is enabled. All shuffles operate on registers.
+    unsafe {
+        let halves = _mm512_add_ps(
+            _mm512_shuffle_f32x4::<0x44>(a, b),
+            _mm512_shuffle_f32x4::<0xee>(a, b),
+        );
+        let quarters = _mm512_add_ps(halves, _mm512_shuffle_f32x4::<0xb1>(halves, halves));
+        let x = _mm512_castps512_ps128(quarters);
+        let y = _mm512_extractf32x4_ps::<2>(quarters);
+        let pairs = _mm_add_ps(_mm_shuffle_ps::<0x44>(x, y), _mm_shuffle_ps::<0xee>(x, y));
+        let sums = _mm_add_ps(pairs, _mm_shuffle_ps::<0xb1>(pairs, pairs));
+        [
+            _mm_cvtss_f32(sums),
+            _mm_cvtss_f32(_mm_movehl_ps(sums, sums)),
+        ]
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[test]
+#[ignore]
+fn profile_pair_sum() {
+    let mut seed = 149u32;
+    let mut value = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) * (0.08 / i32::MAX as f32)
+    };
+    let inputs = std::array::from_fn(|_| Input {
+        qkv: (0..8192).map(|_| value()).collect(),
+        g: std::array::from_fn(|_| -value().abs()),
+        beta: std::array::from_fn(|_| 0.5 + value()),
+        z: Vec::new(),
+    });
+    let state: Vec<_> = (0..H * D * D).map(|_| value()).collect();
+    let mut rows = [state.clone(), state.clone()];
+    let mut outputs = [vec![[[0.; D]; 6]; H], vec![[[0.; D]; 6]; H]];
+    for (steps, fixed, separate) in [
+        (2, true, true),
+        (2, false, true),
+        (3, false, true),
+        (4, false, true),
+        (5, false, true),
+        (6, false, true),
+        (6, false, false),
+    ] {
+        let mut times = [Vec::new(), Vec::new()];
+        for i in 0..68 {
+            for j in 0..2 {
+                let mode = (i + j) % 2;
+                if !separate {
+                    rows[mode].copy_from_slice(&state);
+                }
+                let now = Instant::now();
+                for (head, dst) in rows[mode].chunks_exact_mut(D * D).enumerate() {
+                    let src = separate.then(|| &state[head * D * D..][..D * D]);
+                    let y = &mut outputs[mode][head];
+                    match (fixed, mode) {
+                        (true, 0) => keep_six::<true, false>(&inputs, head, src, dst, y, steps),
+                        (true, _) => keep_six::<true, true>(&inputs, head, src, dst, y, steps),
+                        (false, 0) => keep_six::<false, false>(&inputs, head, src, dst, y, steps),
+                        (false, _) => keep_six::<false, true>(&inputs, head, src, dst, y, steps),
+                    }
+                }
+                black_box((&rows[mode], &outputs[mode]));
+                if i >= 4 {
+                    times[mode].push(now.elapsed().as_nanos());
+                }
+            }
+            if i == 0 {
+                assert!(rows[0]
+                    .iter()
+                    .zip(&rows[1])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                let bits = |m: usize| {
+                    outputs[m]
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(0), bits(1));
+            }
+        }
+        for t in &mut times {
+            t.sort_unstable();
+        }
+        println!(
+            "pair_sum steps={steps} fixed={fixed} separate={separate} old_ns={} new_ns={}",
+            times[0][32], times[1][32]
+        );
+    }
+}
+
 // Carry two rows across all six causal positions before writing state back.
 #[cfg(all(
     feature = "runtime",
     target_arch = "x86_64",
     target_feature = "avx512f"
 ))]
-fn keep_six<const TWO: bool>(
+fn keep_six<const TWO: bool, const PAIR_SUM: bool>(
     inputs: &[Input; 6],
     head: usize,
     source: Option<&[f32]>,
@@ -719,8 +827,9 @@ fn keep_six<const TWO: bool>(
                         pred[r] = _mm512_fmadd_ps(live[r][i], key, pred[r]);
                     }
                 }
+                let sums = if PAIR_SUM { pair_sum(pred) } else { pred.map(lane_sum) };
                 let delta =
-                    [0, 1].map(|r| _mm512_set1_ps((v[j * 2 + r] - lane_sum(pred[r])) * beta));
+                    [0, 1].map(|r| _mm512_set1_ps((v[j * 2 + r] - sums[r]) * beta));
                 let mut out = [_mm512_setzero_ps(); 2];
                 for i in 0..8 {
                     let key = _mm512_loadu_ps(k.as_ptr().add(16 * i));
@@ -730,8 +839,9 @@ fn keep_six<const TWO: bool>(
                         out[r] = _mm512_fmadd_ps(live[r][i], query, out[r]);
                     }
                 }
+                let sums = if PAIR_SUM { pair_sum(out) } else { out.map(lane_sum) };
                 for r in 0..2 {
-                    dst[2 * j + r] = lane_sum(out[r]) * (D as f32).sqrt().recip();
+                    dst[2 * j + r] = sums[r] * (D as f32).sqrt().recip();
                 }
             }
             for r in 0..2 {
@@ -1415,7 +1525,7 @@ impl Layer {
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         if KEEP_SIX.get() {
-            return keep_six::<false>(inputs, head, None, rows, y, steps);
+            return keep_six::<false, false>(inputs, head, None, rows, y, steps);
         }
         // Six causal updates on 8 KiB before moving to the next
         // rows. Gate only after a full head is available for RMS.
@@ -1484,9 +1594,9 @@ impl Layer {
                         let inputs = inputs.as_slice().try_into().unwrap();
                         let y = y.as_mut_slice().try_into().unwrap();
                         if fixed {
-                            keep_six::<true>(inputs, head, Some(old), rows, y, steps);
+                            keep_six::<true, false>(inputs, head, Some(old), rows, y, steps);
                         } else {
-                            keep_six::<false>(inputs, head, Some(old), rows, y, steps);
+                            keep_six::<false, false>(inputs, head, Some(old), rows, y, steps);
                         }
                     }
                 } else {

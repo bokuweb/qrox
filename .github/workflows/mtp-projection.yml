@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      pair_sum:
+        description: Compare paired GDN state reductions on AMD
+        type: boolean
+        default: false
       flat_two:
         description: Compare two-position expert scheduling on synthetic Q6 and Q5
         type: boolean
@@ -117,6 +121,14 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.pair_sum }}" == true ]]; then
+            if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then
+              cargo test --release --locked --bin qrox profile_pair_sum -- --ignored --nocapture | tee sums.log
+              test "$(grep -c 'pair_sum steps=' sums.log)" -eq 7
+              grep -q '1 passed; 0 failed' sums.log
+            fi
+            exit 0
+          fi
           if [[ "${{ inputs.flat_two }}" == true ]]; then
             RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox flat_two_matches
             if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
@@ -319,7 +331,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.flat_two && !inputs.sparse_window && !inputs.q5_header && !inputs.shared_qkv && !inputs.context_mix && !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.live_router && !inputs.flex && !inputs.weak_history && !inputs.cold_copy && !inputs.compact_pair }}
+        if: ${{ !inputs.pair_sum && !inputs.flat_two && !inputs.sparse_window && !inputs.q5_header && !inputs.shared_qkv && !inputs.context_mix && !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.live_router && !inputs.flex && !inputs.weak_history && !inputs.cold_copy && !inputs.compact_pair }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.q8_bias }}" == true ]]; then
