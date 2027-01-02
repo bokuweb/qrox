@@ -74,6 +74,10 @@ on:
         description: Compare GFNI Q6 down projection on mixed MTP decode
         type: boolean
         default: false
+      scale_zmm:
+        description: Compare two-position AVX-512 projection
+        type: boolean
+        default: false
       scale_rows:
         description: Compare expanded-scale Q8 projections on mixed Q6/Q5 MTP decode
         type: boolean
@@ -245,8 +249,9 @@ jobs:
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi
-          if [[ "${{ inputs.scale_rows }}" == true ]]; then
+          if [[ "${{ inputs.scale_rows }}" == true || "${{ inputs.scale_zmm }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SIGN_ROWS=1 QROX_SIGN_MODE=65
+            if [[ "${{ inputs.scale_zmm }}" == true ]]; then export QROX_SIGN_MODE=66; fi
             cargo test --release --locked --lib expanded_pair_matches_dynamic_projection | grep 'expanded_pair_matches_dynamic_projection .* ok'
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0

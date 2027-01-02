@@ -2094,6 +2094,36 @@ pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
     inputs: &[UnrolledPair<EXPANDED>],
     out: &mut [[f32; STRIDE]],
 ) -> bool {
+    pair_scale_impl::<STRIDE, EXPANDED, false>(matrix, inputs, out)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_scale_zmm<const STRIDE: usize>(
+    matrix: &[Block],
+    inputs: &[UnrolledPair<true>],
+    out: &mut [[f32; STRIDE]],
+) -> bool {
+    pair_scale_impl::<STRIDE, true, true>(matrix, inputs, out)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_scale_impl<const STRIDE: usize, const EXPANDED: bool, const ZMM: bool>(
+    matrix: &[Block],
+    inputs: &[UnrolledPair<EXPANDED>],
+    out: &mut [[f32; STRIDE]],
+) -> bool {
     if STRIDE < 2 {
         return false;
     }
@@ -2111,6 +2141,8 @@ pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
         // Unaligned loads read exactly the corresponding array sizes.
         unsafe {
             let mut acc = [_mm256_setzero_ps(); 2];
+            let zero = _mm512_setzero_si512();
+            let mut both = _mm512_setzero_ps();
             for ((w, h), pair) in row.chunks_exact(2).zip(halves.iter()).zip(bytes.iter()) {
                 let h = _mm_loadu_si128(h.as_ptr().cast());
                 let factors = if EXPANDED {
@@ -2127,6 +2159,22 @@ pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
                 };
                 for k in 0..2 {
                     let v = _mm256_loadu_si256(w[k].values.as_ptr().cast());
+                    if ZMM {
+                        // Low and high halves evaluate the two positions in the
+                        // same block order. pair[k] contains two adjacent 32-byte arrays.
+                        let weights = _mm512_broadcast_i64x4(v);
+                        let u = _mm512_loadu_si512(pair[k].as_ptr().cast());
+                        let bias = _mm512_dpbusd_epi32(zero, _mm512_set1_epi8(-128), weights);
+                        let dot = _mm512_dpbusd_epi32(_mm512_sub_epi32(zero, bias), u, weights);
+                        let indices = if k == 0 {
+                            _mm512_mask_blend_epi32(0xff00, zero, _mm512_set1_epi32(1))
+                        } else {
+                            _mm512_mask_blend_epi32(0xff00, _mm512_set1_epi32(2), _mm512_set1_epi32(3))
+                        };
+                        let f = _mm512_permutexvar_ps(indices, _mm512_castps256_ps512(factors));
+                        both = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), f, both);
+                        continue;
+                    }
                     let correction = w[k].bias(v);
                     for (i, block) in pair[k].iter().enumerate() {
                         let u = _mm256_loadu_si256(block.as_ptr().cast());
@@ -2140,6 +2188,12 @@ pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
                         acc[i] = _mm256_fmadd_ps(dot, f, acc[i]);
                     }
                 }
+            }
+            if ZMM {
+                acc = [
+                    _mm512_castps512_ps256(both),
+                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(both))),
+                ];
             }
             for (v, y) in acc.into_iter().zip(dst) {
                 let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
@@ -2174,6 +2228,14 @@ fn expanded_pair_matches_dynamic_projection() {
         let mut expected = [[17.; 6]; 7];
         let mut actual = expected;
         assert!(matvec_prefix::<2, 6>(w, x, &mut expected));
+        assert!(!pair_scale_zmm(&w[1..], &pair, &mut actual));
+        assert_eq!(actual, [[17.; 6]; 7]);
+        assert!(pair_scale_zmm(w, &pair, &mut actual));
+        assert_eq!(
+            actual.map(|r| r.map(f32::to_bits)),
+            expected.map(|r| r.map(f32::to_bits))
+        );
+        actual = [[17.; 6]; 7];
         assert!(!pair_scale_prefix(&w[1..], &pair, &mut actual));
         assert_eq!(actual, [[17.; 6]; 7]);
         assert!(pair_scale_prefix(w, &pair, &mut actual));
