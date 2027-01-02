@@ -7143,6 +7143,8 @@ fn profile_pair_layers() {
         })
         .collect();
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let ablate = std::env::var_os("QROX_PAIR_ABLATE").is_some();
+    let label = if ablate { "heap_direct_stackcopy_stack" } else { "split_stack_flat_local" };
     for shared in [0, 2, 4, 8] {
         let mut jobs = Vec::new();
         for i in 0..shared {
@@ -7157,12 +7159,20 @@ fn profile_pair_layers() {
             for offset in 0..4 {
                 let mode = (round + offset) % 4;
                 out[mode].as_flattened_mut().fill(f32::NAN);
+                if ablate {
+                    // Set worker-local policies before timing, including thieves.
+                    pool.broadcast(|_| {
+                        Q6_BLOCKS4.set(true);
+                        LIVE_DIRECT_GROUP.set(mode == 1);
+                        LIVE_STAGE_DOWN.set(mode == 2);
+                    });
+                }
                 let start = Instant::now();
                 pool.install(|| {
                     LIVE_GROUP_SPLIT.set(4);
-                    LIVE_STACK_PAIR.set(mode != 0);
-                    LIVE_FLAT_TWO.set(mode == 2);
-                    LIVE_QUEUE_LOCAL.set(if mode == 3 { 2 } else { 0 });
+                    LIVE_STACK_PAIR.set(if ablate { mode >= 2 } else { mode != 0 });
+                    LIVE_FLAT_TWO.set(!ablate && mode == 2);
+                    LIVE_QUEUE_LOCAL.set(if !ablate && mode == 3 { 2 } else { 0 });
                     for (experts, dst) in weights.chunks_exact(16).zip(out[mode].chunks_exact_mut(16)) {
                         let (pairs, singles) = dst.split_at_mut(2 * shared);
                         let (both, one) = jobs.split_at(2 * shared);
@@ -7186,7 +7196,7 @@ fn profile_pair_layers() {
             samples.sort_unstable_by(f64::total_cmp);
             (samples[7] + samples[8]) / 2.
         });
-        println!("pair_layers threads={} shared={shared} split_stack_flat_local_us={us:.1?}",
+        println!("pair_layers threads={} shared={shared} {label}_us={us:.1?}",
                  pool.current_num_threads());
     }
 }

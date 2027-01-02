@@ -123,6 +123,8 @@ jobs:
             for n in 4 2 4; do
               RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_pair_layers -- --ignored --nocapture | tee pair.log
               test "$(grep -c '^pair_layers threads=' pair.log)" -eq 4
+              QROX_PAIR_ABLATE=1 RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_pair_layers -- --ignored --nocapture | tee pair.log
+              test "$(grep -c '^pair_layers threads=' pair.log)" -eq 4
             done
             exit 0
           fi
