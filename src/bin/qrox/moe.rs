@@ -669,6 +669,8 @@ thread_local! {
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_BUSY_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_FLAT_TWO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static LIVE_HALF_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_QUEUE_LOCAL: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1811,6 +1813,8 @@ fn dispatch_groups(
     // Read the policy before dispatch. A stolen job may run on another worker.
     let live_parts = if split_live { LIVE_GROUP_SPLIT.get() } else { 0 };
     let busy_split = split_live && LIVE_BUSY_SPLIT.get();
+    #[cfg(test)]
+    let half_single = split_live && inputs.len() == 2 && LIVE_HALF_SINGLE.get();
     let down8 = split_live && LIVE_DOWN8.get();
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let two = LIVE_Q6_TWO.get();
@@ -1849,6 +1853,10 @@ fn dispatch_groups(
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
         if (split_single || finish) && g.len() == 1 {
             let q = &inputs[g[0].1 / 8];
+            #[cfg(test)]
+            if half_single {
+                return split_rows::<2>(q, weights, &mut dst[0]);
+            }
             if busy_split && !down8 {
                 split_rows_mode::<4, true>(q, weights, &mut dst[0]);
             } else if down8 {
@@ -2001,11 +2009,11 @@ fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
 // Preserve its scale and reduction order even when workers steal subtrees.
 #[cfg(feature = "runtime")]
 fn split_hidden(q: &[Input; 8], weights: &[Matrix; 3]) -> [Input; 2] {
-    split_hidden_mode::<false>(q, weights)
+    split_hidden_mode::<false, false>(q, weights)
 }
 
 #[cfg(feature = "runtime")]
-fn split_hidden_mode<const BUSY: bool>(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
+fn split_hidden_mode<const BUSY: bool, const HALF: bool>(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
     let hidden = |half: usize| {
         let projection = |m: &Matrix| {
             let mut y = [0.; 256];
@@ -2015,7 +2023,8 @@ fn split_hidden_mode<const BUSY: bool>(q: &[Input; 8], [gate, up, _]: &[Matrix; 
         };
         // Recheck after stealing a half. Other experts in this worker's
         // deque already expose parallelism, so keep both projections local.
-        let (mut a, b) = if BUSY && rayon_core::current_thread_has_pending_tasks() == Some(true) {
+        // With two tasks, each owns one complete gate/up quantization block.
+        let (mut a, b) = if HALF || (BUSY && rayon_core::current_thread_has_pending_tasks() == Some(true)) {
             (projection(gate), projection(up))
         } else {
             rayon::join(|| projection(gate), || projection(up))
@@ -2040,9 +2049,19 @@ fn split_rows_mode<const PARTS: usize, const BUSY: bool>(
     q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048],
 ) {
     use rayon::prelude::*;
-    const { assert!(matches!(PARTS, 4 | 8)) };
-    let h = split_hidden_mode::<BUSY>(q, weights);
+    const { assert!(matches!(PARTS, 2 | 4 | 8)) };
+    let h = if PARTS == 2 {
+        split_hidden_mode::<false, true>(q, weights)
+    } else {
+        split_hidden_mode::<BUSY, false>(q, weights)
+    };
     let down = &weights[2];
+    if PARTS == 2 {
+        let (a, b) = dst.split_at_mut(1024);
+        let (l, r) = down.1.split_at(down.1.len() / 2);
+        rayon::join(|| down.apply_rows(l, &h, a), || down.apply_rows(r, &h, b));
+        return;
+    }
     if BUSY && rayon_core::current_thread_has_pending_tasks() == Some(true) {
         return down.apply(&h, dst);
     }
@@ -3778,6 +3797,9 @@ fn split_experts_match_full_rows() {
             );
         });
         assert_eq!(busy.map(f32::to_bits), expected[0].map(f32::to_bits));
+        actual.fill(f32::NAN);
+        split_rows::<2>(&q, &weights, &mut actual);
+        assert_eq!(actual.map(f32::to_bits), expected[0].map(f32::to_bits), "kind={kind}");
         actual.fill(f32::NAN);
         split_rows::<8>(&q, &weights, &mut actual);
         assert_eq!(actual.map(f32::to_bits), expected[0].map(f32::to_bits), "kind={kind}");
@@ -6919,6 +6941,18 @@ fn profile_live_router_tiles() {
 #[test]
 #[ignore = "stream mixed Q5/Q6 experts for two positions in release mode"]
 fn profile_flat_two() {
+    profile_two_schedules(false);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "compare two and four tasks on singleton experts in release mode"]
+fn profile_half_single() {
+    profile_two_schedules(true);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_two_schedules(half: bool) {
     let (q, _) = fixture(14, 210, (14, 210), 42);
     let mut r = q;
     r.rotate_left(1);
@@ -6932,7 +6966,7 @@ fn profile_flat_two() {
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
     pool.broadcast(|_| {
         LIVE_GROUP_SPLIT.set(4);
-        LIVE_STACK_PAIR.set(true);
+        LIVE_STACK_PAIR.set(!half);
     });
     for shared in [0, 4, 8] {
         let mut jobs = Vec::new();
@@ -6952,7 +6986,8 @@ fn profile_flat_two() {
             for mode in [round % 2, 1 - round % 2] {
                 let start = Instant::now();
                 pool.install(|| {
-                    LIVE_FLAT_TWO.set(mode == 1);
+                    LIVE_FLAT_TWO.set(!half && mode == 1);
+                    LIVE_HALF_SINGLE.set(half && mode == 1);
                     let (pairs, singles) = out[mode].split_at_mut(2 * shared);
                     let (both, one) = jobs.split_at(2 * shared);
                     let groups = both
@@ -6980,14 +7015,15 @@ fn profile_flat_two() {
                 .zip(out[1].as_flattened())
                 .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
         }
-        let [nested, flat] = times.map(|mut v| {
+        let [nested, variant] = times.map(|mut v| {
             v.sort_unstable_by(f64::total_cmp);
             (v[15] + v[16]) / 2.
         });
+        let label = if half { "half" } else { "flat" };
         println!(
-            "threads={} shared={shared} nested_us={nested:.1} flat_us={flat:.1} speedup={:.3}",
+            "threads={} shared={shared} nested_us={nested:.1} {label}_us={variant:.1} speedup={:.3}",
             pool.current_num_threads(),
-            nested / flat
+            nested / variant
         );
     }
 }
