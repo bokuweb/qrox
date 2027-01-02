@@ -223,6 +223,7 @@ pub(crate) struct Shortlist {
     recent_exclude: Option<[u64; 4]>,
     pub(crate) cluster: bool,
     pub(crate) joint_scan: bool,
+    pub(crate) tree_topk: bool,
     calls: AtomicUsize,
 }
 impl Shortlist {
@@ -238,6 +239,7 @@ impl Shortlist {
             recent_exclude: None,
             cluster: false,
             joint_scan: false,
+            tree_topk: false,
             prefix: w.len() / (B * 16),
             tiles: w.par_chunks_exact(B * 16).map(Tile::pack).collect(),
             calls: 0.into(),
@@ -434,9 +436,17 @@ impl Shortlist {
         let count = dense + if sparse && self.joint_scan { self.sparse.len() } else { 0 };
         let grain = count.div_ceil(4 * rayon::current_num_threads());
         let compare = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
-        let mut best: Vec<_> = (0..count.div_ceil(grain))
+        // Non-mass probes expose the unsorted shortlist, so keep its original order.
+        let tree = MASS && self.tree_topk;
+        let trim = |rows: &mut Vec<(f32, usize)>| {
+            if rows.len() > K {
+                rows.select_nth_unstable_by(K - 1, compare);
+                rows.truncate(K);
+            }
+        };
+        let pieces = (0..count.div_ceil(grain))
             .into_par_iter()
-            .flat_map_iter(|piece| {
+            .map(|piece| {
                 let mut rows = Vec::with_capacity(2 * K);
                 let mut floor = f32::NEG_INFINITY;
                 let start = piece * grain;
@@ -467,9 +477,22 @@ impl Shortlist {
                         }
                     }
                 }
+                if tree {
+                    trim(&mut rows);
+                }
                 rows
-            })
-            .collect();
+            });
+        // Each child already has at most K rows, with space for 2*K. A loser
+        // has K better IDs in this subtree even when its score is tied.
+        let mut best: Vec<_> = if tree {
+            pieces.reduce_with(|mut a, b| {
+                a.extend(b);
+                trim(&mut a);
+                a
+            }).unwrap_or_default()
+        } else {
+            pieces.flat_map_iter(|rows| rows).collect()
+        };
         // History tiles compete with prefix rows before the same exact Q8 rerank.
         if !joint && !extra.is_empty() {
             best.par_extend(extra.par_iter().flat_map_iter(|&i| {
@@ -485,10 +508,7 @@ impl Shortlist {
                     .filter(|&(_, id)| id != usize::MAX && extra.binary_search(&(id / 16)).is_err())
             }));
         }
-        if best.len() > K {
-            best.select_nth_unstable_by(K - 1, compare);
-            best.truncate(K);
-        }
+        trim(&mut best);
         if !MASS {
             if let Some(ids) = candidates.as_deref_mut() {
                 ids.clear();
@@ -622,8 +642,14 @@ fn packed_scores_and_selection() {
             (result, ranks)
         };
         let expected = scan(&restricted);
-        restricted.joint_scan = true;
-        assert_eq!(scan(&restricted), expected);
+        for joint in [false, true] {
+            restricted.joint_scan = joint;
+            for tree in [false, true] {
+                restricted.tree_topk = tree;
+                assert_eq!(scan(&restricted), expected);
+            }
+        }
+        restricted.tree_topk = false;
         restricted.joint_scan = false;
     }
     let mut selected: Vec<_> = (400..408).chain(800..808).collect();
@@ -649,11 +675,13 @@ fn packed_scores_and_selection() {
     let overlap = restricted.live_mass(&w, x, Some(&mut ranks), Some(&extra)).unwrap();
     assert_eq!(ranks.iter().filter(|&&v| v == 937).count(), 1);
     restricted.joint_scan = true;
+    restricted.tree_topk = true;
     for (history, expected) in [(&[][..], sparse), (&extra[..], overlap)] {
         assert_eq!(restricted.live_mass(&w, x, Some(&mut ranks), Some(history)).unwrap(), expected);
         assert_eq!(ranks.iter().filter(|&&v| v == 937).count(), 1);
     }
     restricted.joint_scan = false;
+    restricted.tree_topk = false;
     restricted.set_rows(K, false).unwrap();
     assert_eq!(restricted.rows(&[]), K);
     assert_eq!(restricted.live_mass(&w, x, None, Some(&extra)).unwrap(), overlap);
@@ -813,7 +841,7 @@ fn profile_windows(sparse: bool) {
     use crate::parallel::read_profile_blocks as read;
     let w = match std::env::var_os("QROX_Q8_OUTPUT") {
         Some(path) => read(path),
-        None if sparse => {
+        None if sparse || std::env::var_os("QROX_COMPARE_TREE_TOPK").is_some() => {
             let mut rng = 53u32;
             (0..248320 * B).map(|_| Block {
                 scale: (0x1800u16 | ((rng >> 16) as u16 & 0x3ff)).to_le_bytes(),
@@ -837,6 +865,7 @@ fn profile_windows(sparse: bool) {
     }
     let extra = head.history_tiles(&[96000, 97000, 98000, 180000]);
     if !sparse { assert_eq!(extra.len(), 513); }
+    let tree = std::env::var_os("QROX_COMPARE_TREE_TOPK").is_some();
     let mut times = [Vec::new(), Vec::new()];
     for i in 0..260 {
         // Synthetic queries from strided weight rows, alternating AB and BA.
@@ -845,7 +874,8 @@ fn profile_windows(sparse: bool) {
         let mut reference = None;
         for j in 0..2 {
             let mode = (i + j) % 2;
-            head.joint_scan = mode == 1;
+            head.joint_scan = tree || mode == 1;
+            head.tree_topk = tree && mode == 1;
             let mut ranks = Vec::new();
             let now = std::time::Instant::now();
             let result = head.scan::<true, true, false>(&w, q, Some(&mut ranks), Some(&extra)).unwrap();
@@ -862,7 +892,7 @@ fn profile_windows(sparse: bool) {
     }
     for (mode, mut values) in times.into_iter().enumerate() {
         values.sort_unstable();
-        println!("joint={mode} p25_us={} p50_us={} p75_us={}", values[64], values[128], values[192]);
+        println!("{}={mode} p25_us={} p50_us={} p75_us={}", if tree { "tree" } else { "joint" }, values[64], values[128], values[192]);
     }
 }
 

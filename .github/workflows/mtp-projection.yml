@@ -133,6 +133,12 @@ jobs:
             RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 packed_scores_and_selection profile_sparse_window | tee sparse.log
             test "$(grep -c 'joint=.*p50_us=' sparse.log)" -eq 2
             grep -q '2 passed; 0 failed' sparse.log
+            for trial in 1 2 3; do
+              echo "Top-128 trial $trial"
+              QROX_COMPARE_TREE_TOPK=1 RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox -- --ignored --nocapture --test-threads=1 profile_history_window profile_sparse_window | tee tree.log
+              test "$(grep -c 'tree=.*p50_us=' tree.log)" -eq 4
+              grep -q '2 passed; 0 failed' tree.log
+            done
             exit 0
           fi
           if [[ "${{ inputs.q5_header }}" == true ]]; then

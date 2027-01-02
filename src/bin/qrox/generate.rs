@@ -1428,6 +1428,7 @@ pub fn run(
         Ok("2") => 2,
         _ => return Err(invalid()),
     };
+    let tree_topk = flags("QROX_MTP_TREE_TOPK", "0")?;
     let joint_scan = flags("QROX_MTP_JOINT_SCAN", "0")?;
     let compact_tail = flags("QROX_MTP_COMPACT_TAIL", "0")?;
     let auto_kana_rows = flags("QROX_MTP_AUTO_JAPANESE", "0")?;
@@ -2748,6 +2749,8 @@ pub fn run(
                 }
                 head.cluster = cluster;
                 head.joint_scan = joint_scan[round % joint_scan.len()];
+                head.tree_topk = tree_topk[round % tree_topk.len()];
+                println!("mtp_tree_topk={}", head.tree_topk);
                 println!("mtp_joint_scan={}", head.joint_scan);
                 println!("mtp_cluster={cluster}");
                 println!("mtp_coarse_prefix_rows={rows}");
