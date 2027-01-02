@@ -747,6 +747,8 @@ fn blocks4_matches_single() {
                 stream_layout::<K, true, false, 0, 2, 64, true, true, false>,
                 matvec_gfni_group::<K>,
                 stream_layout::<K, true, true, 0, 2, 64, true, true, false>,
+                stream_layout::<K, false, false, 0, 4, 64, true, true, false>,
+                stream_layout::<K, false, false, 4, 4, 64, true, true, false>,
             ] {
                 assert!(f(data, &x, &mut actual[..n]));
                 assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
@@ -1869,7 +1871,7 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 27] = [
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 29] = [
             matvec_blocks4_impl::<K, false, false, 0, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 1, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 2, 4, 64>,
@@ -1908,6 +1910,8 @@ fn profile_q6_stream() {
             stream_layout::<K, true, false, 0, 2, 64, true, true, false>,
             matvec_gfni_group::<K>,
             stream_layout::<K, true, true, 0, 2, 64, true, true, false>,
+            stream_layout::<K, false, false, 0, 4, 64, true, true, false>,
+            stream_layout::<K, false, false, 4, 4, 64, true, true, false>,
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1922,7 +1926,7 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 27];
+            let mut times = [[0u128; 15]; 29];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1946,7 +1950,7 @@ fn profile_q6_stream() {
                 a[7]
             });
             std::println!(
-                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4,split,gfni_late,gfni_split,gfni_align,gfni_group,gfni_align_group ns={med:?}"
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4,split,gfni_late,gfni_split,gfni_align,gfni_group,gfni_align_group,gfni_seed_shuffle,gfni_seed_shuffle_pf4 ns={med:?}"
             );
         }
     }
