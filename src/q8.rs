@@ -3029,7 +3029,8 @@ impl<const B: usize> Panel16<B> {
             };
             let a = two(four(&cols[0], r), four(&cols[1], r));
             // Use the last two slots for the next four rows in a
-            // two-column tile, or duplicate column 2 in a three-column tile.
+            // two-column tile. Otherwise finish the first four columns,
+            // duplicating column 2 if there are only three.
             let b = if TWO {
                 two(four(&cols[0], r + 2), four(&cols[1], r + 2))
             } else {
@@ -3075,7 +3076,21 @@ impl<const B: usize> Panel16<B> {
 
     /// Score two to five live positions from a resident 16-row panel.
     pub fn score_prefix<const N: usize>(&self, x: &[[Single; N]; B], out: &mut [[f32; N]; 16]) {
-        self.score_kernel::<N, 4, B, N, false>(
+        // Only the 4096-input projections consistently gained on EPYC.
+        if B == 128 && matches!(N, 3 | 4) {
+            self.score_short::<N, true>(x, out)
+        } else {
+            self.score_short::<N, false>(x, out)
+        }
+    }
+
+    #[inline(always)]
+    fn score_short<const N: usize, const WIDE: bool>(
+        &self,
+        x: &[[Single; N]; B],
+        out: &mut [[f32; N]; 16],
+    ) {
+        self.score_kernel::<N, 4, B, N, WIDE>(
             |k, c| {
                 let a = &x[k][c];
                 (&a.values, &a.correction, a.scale)
@@ -3234,7 +3249,7 @@ impl<const B: usize> Panel16<B> {
         const {
             assert!(
                 matches!((N, PAIRS, C), (6, 2, 6) | (6, 4, 6) | (6, 4, 3))
-                    || (N >= 3 && N <= 5 && PAIRS == 4 && C == N && (!WIDE || N < 5))
+                    || (N >= 3 && N <= 5 && PAIRS == 4 && C == N)
                     || (N == 5 && PAIRS == 2 && C == 5 && !WIDE)
                     || (N == 2 && PAIRS == 4 && C == 2)
             );
@@ -3317,7 +3332,7 @@ impl<const B: usize> Panel16<B> {
                         _mm512_storeu_ps(dst.as_mut_ptr(), _mm512_permutexvar_ps(order, sums));
                         continue;
                     }
-                    if WIDE {
+                    if WIDE && N == 6 {
                         // 8x3 tiles arrive in consecutive left/right pairs.
                         // For 4x6 and 8x6 both halves already reside in acc.
                         for r in 0..PAIRS / 2 {
@@ -3755,15 +3770,11 @@ mod panel_reduce {
                 let start = Instant::now();
                 for (p, y) in black_box(&panels).iter().zip(dst.iter_mut()) {
                     if m == 0 {
+                        p.score_short::<N, false>(&input, y)
+                    } else if B == 128 {
                         p.score_prefix(&input, y)
                     } else {
-                        p.score_kernel::<N, 4, B, N, true>(
-                            |k, c| {
-                                let v = &input[k][c];
-                                (&v.values, &v.correction, v.scale)
-                            },
-                            y,
-                        )
+                        p.score_short::<N, true>(&input, y)
                     }
                 }
                 black_box(dst);
@@ -3780,6 +3791,28 @@ mod panel_reduce {
             (v[9] + v[10]) / 2
         });
         std::println!("panel_short blocks={B} cols={N} panels={count} old_wide_ns={ns:?}");
+    }
+
+    #[test]
+    fn short_reductions_match_raw() {
+        fn check<const N: usize>() {
+            let raw: Vec<_> = (0..16 * 128).map(block).collect();
+            let input: Vec<_> = (77..77 + N * 128).map(block).collect();
+            let packed = core::array::from_fn(|k| {
+                core::array::from_fn(|c| Single::pack(&input[c * 128 + k]))
+            });
+            let mut expected = [[0.; N]; 16];
+            assert!(matvec_prefix::<N, N>(&raw, &input, &mut expected));
+            let mut actual = [[f32::NAN; N]; 16];
+            Panel16::<128>::pack(&raw).score_prefix(&packed, &mut actual);
+            for (x, y) in actual.iter().zip(expected) {
+                assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
+            }
+        }
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
     }
 
     #[test]
