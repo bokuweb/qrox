@@ -1884,7 +1884,7 @@ impl Layer {
             cache.recorded
         };
         assert!((1..=width).contains(&keep));
-        let short = matches!(cache.recorded, 2 | 3) && cache.projected.len() == 1;
+        let one_tile = cache.projected.len() == 1 && (2..=6).contains(&width);
         cache.recording = false;
         cache.recorded = 0;
         if !cache.previous.is_empty() {
@@ -1915,7 +1915,7 @@ impl Layer {
             }
         }
         cache.steps.clear();
-        if short && cache.projected[0].1.len() == 12288 {
+        if one_tile && cache.projected[0].1.len() == 12288 {
             cache.pair_scratch = std::mem::take(&mut cache.projected[0].1);
         }
         cache.projected.clear();
@@ -2317,10 +2317,13 @@ impl Layer {
             .map(quant)
             .collect::<Vec<_>>();
         let mut bas = [[0.; 6]; 64];
-        // project_prefix overwrites all live columns. input_short and
-        // rollback only read the live prefix, even when the width changes.
+        // Projection overwrites every live column. The convolution and
+        // rollback only advance through the live prefix, even across widths.
+        // Keep at most one allocation per cache, including full tiles.
         #[cfg(feature = "runtime")]
-        let recycle = matches!(columns, 2 | 3)
+        let recycle = sequential
+            && (2..=6).contains(&steps)
+            && caches[0].projected.is_empty()
             && caches[0].recording
             && INPUT_PAIR.get()
             && REUSE_PAIR.get()
@@ -2922,7 +2925,7 @@ fn fused_convolution_and_packing_match_each_step() {
                 assert!(serial.state.0 == prefix.state.0);
                 assert!(serial.history.past == prefix.history.past);
             }
-            for width in (t + 2)..=3 {
+            for width in (t + 2)..=6 {
                 let mut rejected = fused.clone();
                 let mut rows = projected.clone();
                 for row in &mut rows {
@@ -4956,10 +4959,11 @@ fn profile_live_gdn() {
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
     let join_ba = std::env::var_os("QROX_COMPARE_JOIN_BA").is_some();
+    let reuse = std::env::var_os("QROX_COMPARE_REUSE_TILE").is_some();
     let conv = std::env::var_os("QROX_COMPARE_CONV_LONG").is_some();
     let long = conv || std::env::var_os("QROX_COMPARE_PACK_LONG").is_some();
     assert!(!long || !join_ba);
-    let prefix = long || join_ba || std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
+    let prefix = reuse || long || join_ba || std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
     let include_commit = std::env::var_os("QROX_SCAN_COMMIT").is_some();
     let reject = std::env::var_os("QROX_SCAN_REJECT").is_some();
@@ -4969,7 +4973,7 @@ fn profile_prefixes(model: &Layer) {
         .map(|s| s.parse::<usize>().unwrap());
     assert!(!prefix || (!scan && compare_rows.is_none()));
     for direct in [false, true] {
-        let max_live = if join_ba { 2 } else { 5 };
+        let max_live = if reuse { 6 } else if join_ba { 2 } else { 5 };
         for live in (if long { 4 } else { 2 })..=max_live {
             let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
             let mut saved = [Vec::new(), Vec::new()];
@@ -4991,12 +4995,17 @@ fn profile_prefixes(model: &Layer) {
                     BORROW_Z.set(conv);
                     BORROW_Z_CALLS.set(0);
                     crate::parallel::PACK_LONG.set(long && !conv && m == 1);
-                    crate::parallel::GDN_PREFIX.set(prefix && (long || join_ba || m == 1));
-                    if prefix {
-                        assert_eq!(model.direct_prefix(live), long || join_ba || m == 1);
+                    if reuse {
+                        INPUT_PAIR.set(true);
+                        REUSE_PAIR.set(m == 1);
+                    }
+                    crate::parallel::GDN_PREFIX.set(prefix && (reuse || long || join_ba || m == 1));
+                    if prefix && live < 6 {
+                        assert_eq!(model.direct_prefix(live), reuse || long || join_ba || m == 1);
                     }
                     crate::parallel::TAIL_ROWS
                         .set([if m == 0 { 0 } else { compare_rows.unwrap_or(0) }; 4]);
+                    let scratch = c[0].pair_scratch.as_ptr();
                     let now = Instant::now();
                     outputs[m] = if scan && m == 0 {
                         model.mapped_steps(c, &x, None, live, 6)
@@ -5004,6 +5013,12 @@ fn profile_prefixes(model: &Layer) {
                         model.mapped6(c, &x, None, if full_width { 6 } else { live })
                     };
                     let elapsed = now.elapsed();
+                    if reuse {
+                        assert_eq!(c[0].projected[0].1.len(), if m == 1 { 12288 } else { 8192 });
+                        if round > 0 && m == 1 {
+                            assert_eq!(c[0].projected[0].1.as_ptr(), scratch);
+                        }
+                    }
                     if conv {
                         assert_eq!(BORROW_Z_CALLS.get(), if direct { m } else { 0 });
                     } else if long {
@@ -5053,6 +5068,10 @@ fn profile_prefixes(model: &Layer) {
                 t.sort_unstable();
                 t[t.len() / 2]
             });
+            if reuse {
+                eprintln!("reuse_gdn direct={direct} width={live} fresh_us={full} reuse_us={short}");
+                continue;
+            }
             if prefix {
                 eprintln!(
                     "prefix_gdn direct={direct} width={live} prior_us={full} prefix_us={short}"
