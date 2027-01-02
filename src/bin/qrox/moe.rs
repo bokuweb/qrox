@@ -670,6 +670,8 @@ thread_local! {
     pub(super) static LIVE_BUSY_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_FLAT_TWO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     #[cfg(test)]
+    static LIVE_HALF_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
     static LIVE_HALF_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_QUEUE_LOCAL: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1330,7 +1332,7 @@ fn pair_down(
 // All two-position experts share a single down queue. Keep the quantized
 // hidden blocks alive until every quarter finishes. No reduction is split.
 #[cfg(feature = "runtime")]
-fn flat_two<const BUSY: bool>(
+fn flat_two<const BUSY: bool, const QUEUE: bool>(
     groups: Vec<ExpertGroup<'_>>,
     experts: &[[Matrix; 3]],
     inputs: &[[Input; 8]],
@@ -1343,23 +1345,74 @@ fn flat_two<const BUSY: bool>(
         One([Input; 2]),
         Both([[Input; 2]; 2]),
     }
-    let hidden: Vec<_> = groups
-        .par_iter()
-        .map(|(g, _)| {
-            let weights = &experts[g[0].0];
-            if g.len() == 1 {
-                Hidden::One(split_hidden_mode::<BUSY, false>(&inputs[g[0].1 / 8], weights))
-            } else {
-                Hidden::Both(pair_hidden::<BUSY>(
-                    &weights[0],
-                    &weights[1],
-                    inputs.try_into().unwrap(),
-                    wide,
-                    two[0],
-                ))
-            }
-        })
-        .collect();
+    let hidden: Vec<_> = if QUEUE {
+        // Each ticket owns a full 256-value scale block. Both projections
+        // stay on the same worker, even at the tail of the Rayon queue.
+        let halves: Vec<_> = (0..2 * groups.len())
+            .into_par_iter()
+            .map(|ticket| {
+                let g = groups[ticket / 2].0;
+                let [gate, up, _] = &experts[g[0].0];
+                let rows = |m: &Matrix| {
+                    let n = m.1.len() / 2;
+                    let start = ticket % 2 * n;
+                    start..start + n
+                };
+                if g.len() == 1 {
+                    let q = &inputs[g[0].1 / 8];
+                    let mut a = [0.; 256];
+                    let mut b = [0.; 256];
+                    gate.apply_rows(&gate.1[rows(gate)], q, &mut a);
+                    up.apply_rows(&up.1[rows(up)], q, &mut b);
+                    crate::silu::apply(&mut a, &b);
+                    [quant(&a); 2]
+                } else {
+                    let q = inputs.try_into().unwrap();
+                    let mut a = [[0.; 256]; 2];
+                    let mut b = [[0.; 256]; 2];
+                    pair_rows(gate, &gate.1[rows(gate)], q, &mut a, wide, two[0]);
+                    pair_rows(up, &up.1[rows(up)], q, &mut b, wide, two[0]);
+                    std::array::from_fn(|i| {
+                        crate::silu::apply(&mut a[i], &b[i]);
+                        quant(&a[i])
+                    })
+                }
+            })
+            .collect();
+        groups
+            .iter()
+            .zip(halves.chunks_exact(2))
+            .map(|((g, _), h)| {
+                let first = [h[0][0], h[1][0]];
+                if g.len() == 1 {
+                    Hidden::One(first)
+                } else {
+                    Hidden::Both([first, [h[0][1], h[1][1]]])
+                }
+            })
+            .collect()
+    } else {
+        groups
+            .par_iter()
+            .map(|(g, _)| {
+                let weights = &experts[g[0].0];
+                if g.len() == 1 {
+                    Hidden::One(split_hidden_mode::<BUSY, false>(
+                        &inputs[g[0].1 / 8],
+                        weights,
+                    ))
+                } else {
+                    Hidden::Both(pair_hidden::<BUSY>(
+                        &weights[0],
+                        &weights[1],
+                        inputs.try_into().unwrap(),
+                        wide,
+                        two[0],
+                    ))
+                }
+            })
+            .collect()
+    };
     let mut jobs = Vec::with_capacity(groups.len() * 4);
     for ((g, dst), h) in groups.into_iter().zip(&hidden) {
         let down = &experts[g[0].0][2];
@@ -1843,9 +1896,13 @@ fn dispatch_groups(
         // sharing ratios on M1. Keep production scheduling unchanged.
         #[cfg(test)]
         if busy_split {
-            return flat_two::<true>(groups, experts, inputs, wide, two, stage_down);
+            return flat_two::<true, false>(groups, experts, inputs, wide, two, stage_down);
         }
-        return flat_two::<false>(groups, experts, inputs, wide, two, stage_down);
+        #[cfg(test)]
+        if LIVE_HALF_QUEUE.get() {
+            return flat_two::<false, true>(groups, experts, inputs, wide, two, stage_down);
+        }
+        return flat_two::<false, false>(groups, experts, inputs, wide, two, stage_down);
     }
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
@@ -6964,25 +7021,32 @@ fn profile_live_router_tiles() {
 #[test]
 #[ignore = "stream mixed Q5/Q6 experts for two positions in release mode"]
 fn profile_flat_two() {
-    profile_two_schedules(false, false);
+    profile_two_schedules(false, false, false);
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "compare two and four tasks on singleton experts in release mode"]
 fn profile_half_single() {
-    profile_two_schedules(true, false);
+    profile_two_schedules(true, false, false);
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "benchmark gate/up task coalescing with a shared down queue"]
 fn profile_busy_flat_two() {
-    profile_two_schedules(false, true);
+    profile_two_schedules(false, true, false);
 }
 
 #[cfg(all(test, feature = "runtime"))]
-fn profile_two_schedules(half: bool, busy: bool) {
+#[test]
+#[ignore = "compare an indexed activation block queue with nested joins"]
+fn profile_half_queue() {
+    profile_two_schedules(false, false, true);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_two_schedules(half: bool, busy: bool, queue: bool) {
     let (q, _) = fixture(14, 210, (14, 210), 42);
     let mut r = q;
     r.rotate_left(1);
@@ -7016,7 +7080,8 @@ fn profile_two_schedules(half: bool, busy: bool) {
             for mode in [round % 2, 1 - round % 2] {
                 let start = Instant::now();
                 pool.install(|| {
-                    LIVE_FLAT_TWO.set(busy || (!half && mode == 1));
+                    LIVE_HALF_QUEUE.set(queue && mode == 1);
+                    LIVE_FLAT_TWO.set(queue || busy || (!half && mode == 1));
                     LIVE_BUSY_SPLIT.set(busy && mode == 1);
                     LIVE_HALF_SINGLE.set(half && mode == 1);
                     let (pairs, singles) = out[mode].split_at_mut(2 * shared);
@@ -7050,8 +7115,8 @@ fn profile_two_schedules(half: bool, busy: bool) {
             v.sort_unstable_by(f64::total_cmp);
             (v[15] + v[16]) / 2.
         });
-        let label = if busy { "busy_flat" } else if half { "half" } else { "flat" };
-        let base = if busy { "flat" } else { "nested" };
+        let label = if queue { "queue" } else if busy { "busy_flat" } else if half { "half" } else { "flat" };
+        let base = if queue || busy { "flat" } else { "nested" };
         println!(
             "threads={} shared={shared} {base}_us={nested:.1} {label}_us={variant:.1} speedup={:.3}",
             pool.current_num_threads(),
