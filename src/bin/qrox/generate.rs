@@ -297,6 +297,7 @@ struct Execution {
     mtp_copy_wide: bool,
     mtp_copy_history: bool,
     mtp_plan_first: bool,
+    mtp_plan_panel: bool,
     mtp_defer_plan: bool,
     mtp_short_key: bool,
     mtp_record: bool,
@@ -1393,6 +1394,7 @@ pub fn run(
     let mtp_draft_run = flags("QROX_MTP_DRAFT_RUN", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
     let defer_plan = flags("QROX_MTP_DEFER_PLAN", "0")?;
+    let plan_panel = flags("QROX_MTP_PLAN_PANEL", "0")?;
     let plan_first = flags("QROX_MTP_PLAN_FIRST", "0")?;
     let copy_history = flags("QROX_MTP_COPY_HISTORY", "0")?;
     let copy_wide = flags("QROX_MTP_COPY_WIDE", "0")?;
@@ -2284,7 +2286,11 @@ pub fn run(
         });
         println!("single_q8={single}");
         println!("pack_q8={packed:?}");
-        let adaptive = !six && adaptive[round % adaptive.len()];
+        let mtp_plan_panel = plan_panel[round % plan_panel.len()];
+        if mtp_plan_panel && (six || mtp_draft[round % mtp_draft.len()] == 0) {
+            return Err(invalid());
+        }
+        let adaptive = mtp_plan_panel || (!six && adaptive[round % adaptive.len()]);
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let mtp = mtp_draft[round % mtp_draft.len()];
         let reject_head = reject_head[round % reject_head.len()];
@@ -2602,6 +2608,7 @@ pub fn run(
             mtp_copy_min,
             mtp_copy_wide,
             mtp_plan_first,
+            mtp_plan_panel,
             mtp_defer_plan,
             mtp_copy_history: copy_history[round % copy_history.len()],
             mtp_short_key,
@@ -5462,6 +5469,69 @@ fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) 
 // Leave one output slot for the target correction, even on a full hit.
 fn copy_window(wide: bool, depth: usize, remaining: usize) -> usize {
     (if wide { 5 } else { depth }).min(remaining.saturating_sub(1))
+}
+
+// Only use an exact, anchored plan. A rejected token invalidates the
+// prefix on the next pass. Never search for a new alignment in a field.
+fn plan_panel<'a>(
+    plan: &'a [u64],
+    committed: &[u64],
+    remaining: usize,
+    cap: usize,
+    end_pad: bool,
+) -> Option<&'a [u64]> {
+    if committed.is_empty() || remaining < 8 {
+        return None;
+    }
+    let rest = plan.strip_prefix(committed)?;
+    let limit = if end_pad && remaining % 6 >= 2 {
+        remaining.next_multiple_of(6)
+    } else {
+        remaining
+    };
+    // No invented IDs, even in the padded portion of the last panel.
+    let width = limit.min(cap).min(36).min(rest.len() + 1) / 6 * 6;
+    (width >= 12).then(|| &rest[..width - 1])
+}
+
+#[test]
+fn anchored_plan_reserves_a_bonus_and_falls_back_on_divergence() {
+    let plan: Vec<u64> = (0..72).collect();
+    assert_eq!(plan_panel(&plan, &[], 48, 36, false), None);
+    assert_eq!(plan_panel(&plan, &[0, 2], 48, 36, false), None);
+    for n in 1..=72 {
+        for remaining in 0..=72 {
+            for pad in [false, true] {
+                if let Some(ids) = plan_panel(&plan, &plan[..n], remaining, 36, pad) {
+                    let width = ids.len() + 1;
+                    assert!(matches!(width, 12 | 18 | 24 | 30 | 36));
+                    assert!(width <= remaining + if pad { 4 } else { 0 });
+                    assert_eq!(ids, &plan[n..n + width - 1]);
+                }
+            }
+        }
+    }
+    assert_eq!(plan_panel(&plan, &plan[..1], 63, 36, true), Some(&plan[1..36]));
+    assert_eq!(plan_panel(&plan, &plan[..37], 27, 36, true), Some(&plan[37..66]));
+    assert_eq!(plan_panel(&plan, &plan[..37], 27, 36, false), Some(&plan[37..60]));
+}
+
+#[test]
+fn plan_panel_discards_every_unverified_suffix_after_a_mismatch() {
+    let plan: Vec<u64> = (0..72).collect();
+    for remaining in [8, 12, 27, 36] {
+        let panel = plan_panel(&plan, &plan[..1], remaining, 36, true).unwrap();
+        for miss in 0..remaining {
+            let mut row = vec![0];
+            row.extend_from_slice(panel);
+            let mut verified = plan[1..=panel.len() + 1].to_vec();
+            verified[miss] = 999;
+            let (kept, accepted) = commit_slice(&mut row, &verified, remaining);
+            assert_eq!((kept, accepted), (miss + 1, miss));
+            assert_eq!(&row[1..], &verified[..=miss]);
+            assert_eq!(plan_panel(&plan, &row, 36, 36, true), None);
+        }
+    }
 }
 
 fn direct_panel(plan: &[u64], committed: &[u64], remaining: usize, min: usize) -> Option<([u64; 5], usize)> {
@@ -8554,7 +8624,7 @@ impl Model {
             std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
         // Neural-first copying can reuse the example's output separators without
         // enabling lookup-first scheduling. A conflicting plan vetoes raw copying.
-        let mtp_plan = (execution.mtp_copy_min > 0 && !execution.example)
+        let mtp_plan = ((execution.mtp_copy_min > 0 || execution.mtp_plan_panel) && !execution.example)
             .then(|| example_plan(&ids[0])).flatten();
         let mut field_scanned = [0; N];
         let mut plans: [_; N] = std::array::from_fn(|i| {
@@ -8984,7 +9054,18 @@ impl Model {
                     };
                     let mut predictions = None;
                     let mut first_batch = false;
-                    if !end_pass && (!execution.learned || execution.lookup_first) {
+                    let panel = if execution.mtp_plan_panel && pos >= cooldown {
+                        examples[0].as_deref().or(mtp_plan.as_deref()).and_then(|plan| {
+                            plan_panel(plan, &seq[0][prompt..=pos], remaining,
+                                window.limit(seq[0].len()), mtp_end)
+                        }).map(<[u64]>::to_vec)
+                    } else {
+                        None
+                    };
+                    if let Some(tokens) = &panel {
+                        predictions = Some(vec![tokens[..5].try_into().unwrap()]);
+                        plan_batches += 1;
+                    } else if !end_pass && (!execution.learned || execution.lookup_first) {
                         let can_start = execution.first_copy
                             && pos >= cooldown
                             && seq
@@ -9315,7 +9396,9 @@ impl Model {
                             && !execution.records
                             && !execution.columns
                             && !execution.template;
-                        let long = if first_batch || suffix_batch {
+                        let long = if panel.is_some() {
+                            panel
+                        } else if first_batch || suffix_batch {
                             None
                         } else if repeated.is_some() {
                             repeated
@@ -10561,6 +10644,9 @@ impl Model {
         }
         if execution.draft_overlap {
             println!("draft_overlap_fills={overlap_fills}");
+        }
+        if execution.mtp_plan_panel {
+            println!("mtp_plan_panel_batches={plan_batches}");
         }
         if execution.plan_tail {
             println!("plan_tail_batches={plan_batches}");
