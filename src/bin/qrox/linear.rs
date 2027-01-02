@@ -599,10 +599,20 @@ impl Mix {
         sum
     }
     #[cfg(feature = "runtime")]
-    fn gate_short<const N: usize>(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; N]> {
-        let chunks = hidden.as_chunks::<32>().0;
+    fn gate_block<const N: usize>(low: &[[f32; N]], column: usize, block: usize) -> qrox::q8::Block {
+        // The down projection is row-major. Gather one activation block
+        // at a time so the gated path never materializes a transposed Vec.
+        let rows = &low[32 * block..][..32];
+        quant(&std::array::from_fn(|j| {
+            let v = rows[j][column] * 0.25;
+            v * sigmoid(v)
+        }))
+    }
+
+    #[cfg(feature = "runtime")]
+    fn gate_short<const N: usize>(&self, low: &[[f32; N]], normed: &[f32]) -> Vec<[f32; N]> {
         let x: [[_; 8]; N] =
-            std::array::from_fn(|t| std::array::from_fn(|i| quant(&chunks[t * 8 + i])));
+            std::array::from_fn(|t| std::array::from_fn(|i| Self::gate_block(low, t, i)));
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -628,14 +638,8 @@ impl Mix {
         })
     }
     #[cfg(feature = "runtime")]
-    fn gate6(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; 6]> {
+    fn gate6(&self, x: &[qrox::q8::Block; 48], normed: &[f32]) -> Vec<[f32; 6]> {
         use qrox::q8;
-        let x = hidden
-            .as_chunks::<32>()
-            .0
-            .iter()
-            .map(quant)
-            .collect::<Vec<_>>();
         let compute = |kernel: &(dyn Fn(usize, &mut [[f32; 6]]) -> bool + Sync)| {
             Self::gate_tiles(normed, kernel)
         };
@@ -671,14 +675,14 @@ impl Mix {
         ))]
         if self.up.rows >= crate::parallel::PACK_MIN_ROWS.get() {
             if crate::parallel::EXPAND_Q8.get() {
-                let p: Vec<_> = q8::packed::expand(&x).collect();
+                let p: Vec<_> = q8::packed::expand(x).collect();
                 return compute(&|w, y| q8::packed::apply_expanded(weights(w), &p, y));
             }
-            let p: Vec<_> = q8::packed::pack(&x).collect();
+            let p: Vec<_> = q8::packed::pack(x).collect();
             let kernel = crate::parallel::six_kernel(p.len());
             return compute(&|w, y| kernel(weights(w), &p, y));
         }
-        compute(&|w, y| q8::matvec6(weights(w), &x, y))
+        compute(&|w, y| q8::matvec6(weights(w), x, y))
     }
     fn finish<const N: usize>(
         &self,
@@ -686,24 +690,12 @@ impl Mix {
         low: &[[f32; N]],
         _parallel: bool,
     ) -> [Branch; N] {
-        let mut hidden = Vec::with_capacity(N * 256);
-        for i in 0..N {
-            for row in &low[..256] {
-                let v = row[i] * 0.25;
-                hidden.push(v * sigmoid(v));
-            }
-        }
         #[cfg(feature = "runtime")]
         if N == 1 && (self.both_widths() || (FUSE_GATE.get() && crate::parallel::active())) {
             use rayon::prelude::*;
             // Own the same output columns across all four streams. Keep only
             // one tile of logits per worker and preserve the stream order.
-            let packed = hidden
-                .as_chunks::<32>()
-                .0
-                .iter()
-                .map(quant)
-                .collect::<Vec<_>>();
+            let packed: [_; 8] = std::array::from_fn(|k| Self::gate_block(low, 0, k));
             let kernel = crate::parallel::single_kernel();
             let mut input = [0.; 2048];
             #[cfg(all(
@@ -767,9 +759,8 @@ impl Mix {
         ))]
         if self.both_widths() && Self::panel_prefix(N) {
             // Both raw projections may already have been released.
-            let chunks = hidden.as_chunks::<32>().0;
             let x: [[_; N]; 8] = std::array::from_fn(|k| {
-                std::array::from_fn(|i| qrox::q8::Single::pack(&quant(&chunks[i * 8 + k])))
+                std::array::from_fn(|i| qrox::q8::Single::pack(&Self::gate_block(low, i, k)))
             });
             let sum = Self::gate_tiles::<N>(normed, |row, dst| {
                 for (j, tile) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
@@ -797,8 +788,7 @@ impl Mix {
             }
             if N == 2 && DIRECT_GATE2.get() {
                 use rayon::prelude::*;
-                let chunks = hidden.as_chunks::<32>().0;
-                let x: [_; 16] = std::array::from_fn(|i| quant(&chunks[i]));
+                let x: [_; 16] = std::array::from_fn(|i| Self::gate_block(low, i / 8, i % 8));
                 // Pack once before Rayon splits the output. All 128 tiles
                 // share the same two inputs and signed VNNI corrections.
                 #[cfg(all(
@@ -863,7 +853,7 @@ impl Mix {
                     });
                 return branches;
             }
-            let sum = self.gate_short::<N>(&hidden, normed);
+            let sum = self.gate_short::<N>(low, normed);
             return std::array::from_fn(|i| Branch {
                 input: std::array::from_fn(|j| sum[j][i] * 0.25),
                 inject: if low.len() == 256 {
@@ -875,7 +865,8 @@ impl Mix {
         }
         #[cfg(feature = "runtime")]
         if N == 6 && (self.both_widths() || (FUSE_GATE6.get() && crate::parallel::active())) {
-            let sum = self.gate6(&hidden, normed);
+            let x = std::array::from_fn(|i| Self::gate_block(low, i / 8, i % 8));
+            let sum = self.gate6(&x, normed);
             return std::array::from_fn(|i| Branch {
                 input: std::array::from_fn(|j| sum[j][i] * 0.25),
                 inject: if low.len() == 256 {
@@ -884,6 +875,13 @@ impl Mix {
                     std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
                 },
             });
+        }
+        let mut hidden = Vec::with_capacity(N * 256);
+        for i in 0..N {
+            for row in &low[..256] {
+                let v = row[i] * 0.25;
+                hidden.push(v * sigmoid(v));
+            }
         }
         let mut gate = multiply::<N>(&self.up, &hidden);
         crate::silu::sigmoid(gate.as_flattened_mut());
@@ -2282,6 +2280,31 @@ fn profile_hc_rms4() {
             run::<1>(&mix, real);
             run::<6>(&mix, real);
         });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn gate_blocks_match_staged_activation() {
+    fn check<const N: usize>() {
+        let low: Vec<[f32; N]> = (0..260)
+            .map(|j| std::array::from_fn(|i| ((37 * j + 53 * i) % 257) as f32 - 128.))
+            .collect();
+        for column in 0..N {
+            let staged: Vec<_> = low[..256].iter().map(|row| {
+                let v = row[column] * 0.25;
+                v * sigmoid(v)
+            }).collect();
+            for (k, chunk) in staged.as_chunks::<32>().0.iter().enumerate() {
+                assert!(Mix::gate_block(&low, column, k) == quant(chunk));
+            }
+        }
+    }
+    check::<1>();
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
 }
 
 #[cfg(all(test, feature = "runtime"))]
