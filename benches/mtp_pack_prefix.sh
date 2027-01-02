@@ -60,6 +60,9 @@ elif [[ ${QROX_COMPARE_GFNI_PF4:-0} == 1 ]]; then
 elif [[ ${QROX_COMPARE_GFNI_GATE:-0} == 1 ]]; then
   export QROX_PROFILE_Q6_DECODE=1 QROX_Q6_GFNI_PACKED=0
   export QROX_Q6_BLOCKS4=1 QROX_Q6_GFNI_GATE=$QROX_PACK_PREFIX
+  if [[ ${QROX_COMPARE_GFNI_DOWN:-0} == 1 ]]; then
+    export QROX_Q6_GFNI_DOWN=$QROX_PACK_PREFIX
+  fi
   export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_GFNI_PACKED:-0} == 1 ]]; then
   export QROX_PROFILE_Q6_DECODE=1
@@ -133,6 +136,9 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     split(ENVIRON["QROX_Q6_GFNI_GATE"], gate_modes, ",")
     gate_enabled=gate_modes[++gate_round]+0
     if ($1!="q6_gfni_gate=" (gate_enabled ? "true":"false")) bad=1
+}
+/^q6_gfni_seed=/ && ENVIRON["QROX_COMPARE_GFNI_GATE"]==1 {
+    if (++seed_counts!=gate_round || $1!="q6_gfni_seed=" (gate_enabled && ENVIRON["QROX_Q6_GFNI_SEED"]==1 ? "true":"false")) bad=1
 }
 /^q6_gfni_packed=/ && ENVIRON["QROX_COMPARE_GFNI_GATE"]==1 {
     if (++gate_counts!=gate_round || $1!="q6_gfni_packed=false" || $3!="down=0") bad=1
@@ -287,7 +293,7 @@ END {
     if (ENVIRON["QROX_COMPARE_TRIPLE"]==1 && (ntriple!=9 || nwide!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_GROUP"]==1 && (group_counts!=9 || group_round!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_PF4"]==1 && (pf4_counts!=9 || pf4_round!=9)) bad=1
-    if (ENVIRON["QROX_COMPARE_GFNI_GATE"]==1 && (gate_counts!=9 || gate_round!=9)) bad=1
+    if (ENVIRON["QROX_COMPARE_GFNI_GATE"]==1 && (gate_counts!=9 || gate_round!=9 || seed_counts!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_PACKED"]==1 && npk!=9) bad=1
     if (ENVIRON["QROX_COMPARE_EARLY_PAIR"]==1 && nearly!=9) bad=1
     if (ENVIRON["QROX_COMPARE_ALIGN_PAIR"]==1 && nalign!=9) bad=1

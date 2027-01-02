@@ -702,6 +702,7 @@ thread_local! {
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_PACKED: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static Q6_PACKED_GROUP: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_SEED_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED_PF4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED_CALLS: std::cell::Cell<[usize; 2]> = const {std::cell::Cell::new([0; 2])};
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -886,7 +887,9 @@ impl Matrix {
                     let mut calls = Q6_PACKED_CALLS.get();
                     calls[usize::from(x.len() == 2)] += 1;
                     Q6_PACKED_CALLS.set(calls);
-                    if Q6_PACKED_GROUP.get() {
+                    if x.len() == 8 && Q6_SEED_GATE.get() {
+                        q6::matvec_gfni_seed_gate(w, x.try_into().unwrap(), y)
+                    } else if Q6_PACKED_GROUP.get() {
                         if x.len() == 8 {
                             q6::matvec_gfni_group::<8>(w, x.try_into().unwrap(), y)
                         } else {

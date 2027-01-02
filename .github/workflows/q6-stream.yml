@@ -246,6 +246,10 @@ jobs:
               export QROX_COMPARE_GFNI_PF4=1
             else
               export QROX_COMPARE_GFNI_GATE=1
+              # Select gate + down together to compare the two EPYC winners against blocks4.
+              if [[ "${{ inputs.gfni_down }}" == true ]]; then
+                export QROX_Q6_GFNI_SEED=1 QROX_COMPARE_GFNI_DOWN=1
+              fi
             fi
             for hot in 0 1; do
               echo "hot_routes=$hot"

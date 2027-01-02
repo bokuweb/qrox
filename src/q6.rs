@@ -540,6 +540,11 @@ pub fn matvec_gfni_packed_pf4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut 
     stream_layout::<K, false, false, 4, 2, 64, true, true, false>(w, x, y)
 }
 
+/// Single gate/up projection with the seed shuffle and four-tile lookahead.
+pub fn matvec_gfni_seed_gate(w: &[u8], x: &[Input; 8], y: &mut [f32]) -> bool {
+    stream_layout::<8, false, false, 4, 4, 64, true, true, false>(w, x, y)
+}
+
 /// Used only when the caller confirms GFNI and AVX-512 support.
 pub fn matvec_gfni_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
     stream_layout::<2, false, false, 4, 4, 64, false, true, false>(w, x, y)
