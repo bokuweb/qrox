@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One warmup, ABBA BAAB. Compare the routed Q6 down destination or router scheduling.
+# One warmup, ABBA BAAB. Compare the routed Q6 down destination or scheduling.
 set -euo pipefail
 model=${1:?first Qwen4 UD-Q6_K GGUF shard}
 threads=${QROX_THREADS:-32}
@@ -14,9 +14,10 @@ export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MT
 export QROX_MTP_COARSE_ROWS=32768 QROX_MTP_LIVE_RUN=1
 export QROX_DRAFT_TRACE=1
 export QROX_PREDICT=64
-case ${QROX_COMPARE_ROUTER_FIRST:-0} in
-    0) export QROX_MTP_DIRECT_GROUP=0,0,1,1,0,1,0,0,1 ;;
-    1) export QROX_MTP_DIRECT_GROUP=0
+case ${QROX_COMPARE_FULL_SPLIT:-0}:${QROX_COMPARE_ROUTER_FIRST:-0} in
+    1:0) export QROX_MTP_DIRECT_GROUP=0 QROX_MTP_FULL_SPLIT=0,0,1,1,0,1,0,0,1 ;;
+    0:0) export QROX_MTP_DIRECT_GROUP=0,0,1,1,0,1,0,0,1 ;;
+    0:1) export QROX_MTP_DIRECT_GROUP=0
        export QROX_MTP_JOIN=routed,routed,router_first,router_first,routed,router_first,routed,routed,router_first ;;
     *) exit 2 ;;
 esac
@@ -29,7 +30,14 @@ for p in story variable; do
     bash benches/check_greedy.sh "$dir/log"
     [[ $(grep '^seq=0 ids=' "$dir/log" | sort -u | wc -l) -eq 1 ]]
     [[ $(grep -c '^seq=0 ids=' "$dir/log") -eq 9 ]]
-    if [[ ${QROX_COMPARE_ROUTER_FIRST:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_FULL_SPLIT:-0} == 1 ]]; then
+        awk '/^mtp_full_split=/ {
+            ++n
+            mode=(n==3 || n==4 || n==6 || n==9) ? "true" : "false"
+            if ($1 != "mtp_full_split=" mode) bad=1
+        } END { if (bad || n!=9) exit 1 }' "$dir/log"
+        grep -E '^(mtp_full_split=|mtp_expert_width=6 |mtp_expert_split=)' "$dir/log"
+    elif [[ ${QROX_COMPARE_ROUTER_FIRST:-0} == 1 ]]; then
         awk '
             /^mtp_join=/ {
                 ++n

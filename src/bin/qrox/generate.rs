@@ -420,8 +420,9 @@ fn single45_preserves_explicit_projections_and_unmeasured_widths() {
 
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
-const SPLIT_OPTIONS: [&str; 14] = [
+const SPLIT_OPTIONS: [&str; 15] = [
     "QROX_MTP_SPLIT",
+    "QROX_MTP_FULL_SPLIT",
     "QROX_MTP_GROUP_SPLIT",
     "QROX_MTP_STACK_PAIR",
     "QROX_MTP_DIRECT_GROUP",
@@ -1468,6 +1469,10 @@ pub fn run(
         (_, Ok("4")) if live_split => 4,
         _ => return Err(invalid()),
     };
+    let full_flags = flags("QROX_MTP_FULL_SPLIT", "0")?;
+    if full_flags.contains(&true) && !(use_mtp && live_split) {
+        return Err(invalid());
+    }
     let direct_flags = flags("QROX_MTP_DIRECT_GROUP", "0")?;
     let busy_flags = flags("QROX_MTP_BUSY_SPLIT", "0")?;
     let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
@@ -2085,8 +2090,11 @@ pub fn run(
             return Err(invalid());
         }
         let live_profile = live_profile || mtp_expert_guard || dflash_route_width;
+        let full_split = full_flags[round % full_flags.len()];
+        let full_gate = full_split.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let traffic = live_profile.then(|| std::sync::Arc::new(crate::moe::ExpertTraffic::default()));
         pool.broadcast(|_| {
+            crate::moe::FULL_SPLIT.with_borrow_mut(|f| *f = full_gate.clone());
             crate::moe::LIVE_TRAFFIC.with_borrow_mut(|t| *t = traffic.clone());
             crate::moe::PANEL_MIN.set(panel_min);
             crate::moe::LANES16.set(lanes);
@@ -3076,6 +3084,7 @@ pub fn run(
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);
             let [singles, pairs] = total.local_groups;
             println!("mtp_queue_local={queue_local} local_singles={singles} local_pairs={pairs}");
+            println!("mtp_full_split={full_split}");
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
@@ -8545,6 +8554,7 @@ impl Model {
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_by_depth = [MtpCost::default(); 5];
         let mut mtp_committed = 0usize;
+        let full_gate = crate::moe::FULL_SPLIT.with_borrow(Clone::clone);
         let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| {
             N == 1 && (execution.mtp > 0 || (execution.learned && execution.trim_draft))
         });
@@ -9627,7 +9637,17 @@ impl Model {
             if trace_tiles {
                 eprintln!("route_tile pos={pos} prompt={prompt} end={end}");
             }
-            let tile = self.tile::<N, N>(pass, pos, end)?;
+            // Share the verifier scope with stolen Expert jobs. A prompt
+            // tile has the same shape, even when profiling is disabled.
+            let gate = full_gate.as_ref().filter(|_| learned_batch && N == 1);
+            if let Some(f) = gate {
+                f.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let tile = self.tile::<N, N>(pass, pos, end);
+            if let Some(f) = gate {
+                f.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            let tile = tile?;
             if let Some((live, input, before)) = before_tile {
                 let (calls, inputs, sums) = &mut decode_stages[live];
                 *calls += 1;

@@ -608,6 +608,7 @@ fn traffic_drains_first_use_per_position() {
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static FULL_SPLIT: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
     pub(super) static LIVE_TRAFFIC: std::cell::RefCell<Option<std::sync::Arc<ExpertTraffic>>> = const { std::cell::RefCell::new(None) };
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
@@ -2461,7 +2462,9 @@ impl Layer {
             self.wide_q45,
             self.chunk_groups && count > 48,
             self.spread_groups,
-            live && LIVE_SPLIT.get(),
+            (live && LIVE_SPLIT.get()) || (J == 48 && inputs.len() == 6 &&
+                FULL_SPLIT.with_borrow(|flag| flag.as_ref().is_some_and(|f|
+                    f.load(std::sync::atomic::Ordering::Relaxed)))),
         );
         let profile = profile.map(|stats| (stats, Instant::now()));
         let mut out = vec![[0.; 2048]; top.len()];
@@ -3513,12 +3516,12 @@ fn split_experts_match_full_rows() {
     // Mixed Q5/Q6 and all-Q6 layers, contiguous and sparse routing.
     for (kind, size) in [(13, 176), (14, 210)] {
         let (q, weights) = fixture(kind, size, (14, 210), 17);
-        let inputs: Vec<_> = (0..5).map(|i| {
+        let inputs: Vec<_> = (0..6).map(|i| {
             let mut x = q;
             x.rotate_left(i);
             x
         }).collect();
-        for slots in [&[0, 9][..], &[2, 19], &[1, 18, 34], &[1, 9, 20, 25, 32]] {
+        for slots in [&[0, 9][..], &[2, 19], &[1, 18, 34], &[1, 9, 20, 25, 32], &[0, 8, 16, 24, 32, 40]] {
             let jobs: Vec<_> = slots.iter().map(|&i| (0, i)).collect();
             let mut expected = vec![[0.; 2048]; jobs.len()];
             group_run(&weights, &jobs, &inputs, &mut expected, false, false);

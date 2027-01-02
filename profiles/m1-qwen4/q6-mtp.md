@@ -5942,3 +5942,28 @@ M1 Pro、Q6 実モデル、単独生成。暖機 1 回の後 ABBA BAAB で各 4 
 残る 360 回は 6 位置の処理。暖機後も variable の最初の 3 回には
 15,459、230、14 件の major fault があり、速度差の解釈には注意が必要。
 AMD 実測ではない。
+
+### 6位置の検証でExpertの行を分担する実験
+
+`QROX_MTP_FULL_SPLIT=1` は単独MTPの検証で6位置が揃ったときにも
+`QROX_MTP_SPLIT=1` の分割を使う。プロファイルの有無に依存せず、
+同じ形状のプロンプト処理は対象外。既定は無効。
+同一Expertの入力をまとめたまま、gate/upとdownを出力行で分担する。
+今回の比較では `QROX_MTP_GROUP_SPLIT=4` を使用した。
+
+```sh
+QROX_COMPARE_FULL_SPLIT=1 QROX_THREADS=6 bash benches/mtp_direct_group.sh "$model"
+```
+
+M1 Pro、UD-Q6_K実モデル、単独greedy 64トークン。初回を除くABBA BAAB各4回の中央値。
+Aは2〜5位置の分割のみ。Bは6位置にも適用。両入力の各9回で基準IDと一致し、
+採択数も同一。初回はページ読み込みが多く、比較対象のdecodeのmajor fault中央値は両群0。
+
+| 入力 | 6位置の層呼び出し | tok/s A → B | 本体検証 ms A → B | 6位置Expert実行 ms A → B |
+| --- | ---: | ---: | ---: | ---: |
+| story | 0 | 26.53 → 26.51 | 1774.73 → 1778.51 | 対象外 |
+| variable | 360 | 36.58 → 36.28 | 1479.43 → 1493.48 | 373.40 → 381.66 |
+
+variableの6位置は同一Expertをまとめると論理重み量が42.67 GBから26.32 GBになる。
+この共有はAでもBでも実施済み。DRAMの実測転送量ではない。
+追加の行分割でMacの速度改善は見られなかった。AMD 32コアでは未測定。
