@@ -7,6 +7,7 @@ mod mtp;
 #[cfg(test)]
 mod reads;
 mod rejection;
+mod calibration;
 use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
 use std::{fs::File, io::BufReader, time::Duration};
@@ -282,6 +283,7 @@ struct Execution {
     mtp_chain_probe: bool,
     mtp_backoff: bool,
     mtp_flex: bool,
+    mtp_calibrate: bool,
     mtp_first_window: bool,
     mtp_pair_bands: bool,
     mtp_weak_history: bool,
@@ -1418,6 +1420,7 @@ pub fn run(
     let novel_floor = flags("QROX_MTP_NOVEL_FLOOR", "0")?;
     let weak_history = flags("QROX_MTP_WEAK_HISTORY", "0")?;
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
+    let calibrate = flags("QROX_MTP_CALIBRATE", "0")?;
     let flex = flags("QROX_MTP_FLEX", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let probe_keep = percentages("QROX_MTP_PROBE_KEEP_PCT")?;
@@ -2399,6 +2402,7 @@ pub fn run(
         let mtp_low_window = low_windows[round % low_windows.len()];
         let mtp_single_window = single_windows[round % single_windows.len()];
         let mtp_weak_window = weak_windows[round % weak_windows.len()];
+        let mtp_calibrate = calibrate[round % calibrate.len()];
         let mtp_flex = flex[round % flex.len()];
         let mtp_first_window = first_windows[round % first_windows.len()];
         let mtp_reject_pct = reject_pct[round % reject_pct.len()];
@@ -2449,7 +2453,7 @@ pub fn run(
         }
         let mtp_weak_history = weak_history[round % weak_history.len()];
         let mtp_pair_bands = pair_bands[round % pair_bands.len()] || mtp_weak_history;
-        let windows = [mtp_flex, mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
+        let windows = [mtp_calibrate, mtp_flex, mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
         if (mtp_confidence.compact_tail && windows > 0)
             || (mtp_weak_history && (pair_bands[round % pair_bands.len()] || mtp_keep_pct <= mtp_first_pct))
@@ -2486,6 +2490,7 @@ pub fn run(
         println!("mtp_pair_bands={mtp_pair_bands}");
         println!("mtp_novel_floor={mtp_novel_floor}");
         println!("mtp_weak_history={mtp_weak_history}");
+        if mtp_calibrate { println!("mtp_calibrate=true"); }
         if mtp_flex { println!("mtp_flex=true"); }
         println!("mtp_first_window={mtp_first_window}");
         let replay_layers = layer_ranges.as_ref().map_or((0, usize::MAX), |ranges| {
@@ -2509,6 +2514,7 @@ pub fn run(
             mtp_chain_probe,
             mtp_backoff: backoff,
             mtp_flex,
+            mtp_calibrate,
             mtp_first_window,
             mtp_pair_bands,
             mtp_weak_history,
@@ -8701,6 +8707,7 @@ impl Model {
         let mut chain_gate = mtp::ChainGate::default();
         let mut draft_run = mtp::DraftRun::default();
         let mut bands = mtp::PairBands::new(execution.mtp_weak_history);
+        let mut calibration = calibration::Calibration::default();
         let mut first_window = if execution.mtp_low_window {
             mtp::FirstWindow::low(execution.mtp_confidence)
         } else {
@@ -9153,7 +9160,9 @@ impl Model {
                                 } else {
                                     execution.mtp_confidence
                                 };
-                                let policy = if execution.mtp_flex {
+                                let policy = if execution.mtp_calibrate {
+                                    base.calibrated(&calibration)
+                                } else if execution.mtp_flex {
                                     first_window.flex(base, &mtp_by_depth[0])
                                 } else {
                                     first_window.choose(base, &mtp_by_depth[0], execution.mtp_weak_window)
@@ -9184,7 +9193,7 @@ impl Model {
                                         } else { 0. })
                                         .raise_first(rejection.take_floor(execution.mtp_reject_pct)),
                                     None,
-                                    (trace || track_first || execution.mtp_probe_guard || execution.mtp_chain_fast || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
+                                    (trace || track_first || execution.mtp_calibrate || execution.mtp_probe_guard || execution.mtp_chain_fast || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
                                     execution.probe_head.then_some(&mut candidates),
                                     execution.mtp_copy_wide,
                                     |seed| {
@@ -10185,6 +10194,11 @@ impl Model {
                             bands.record(execution.mtp_confidence, score, matched > 0);
                         }
                     }
+                    if execution.mtp_calibrate {
+                        if let Some((_, score)) = first_score {
+                            calibration.observe(score, matched > 0);
+                        }
+                    }
                     if track_first && first_score.is_some_and(|(_, score)| first_window.tracks(score, execution.mtp_weak_window)) {
                         first_window.observe(matched > 0);
                     }
@@ -10470,6 +10484,9 @@ impl Model {
                         if execution.mtp_cold_pause {
                             learned_resume = learned_resume.max(pos + cold.observe(guess == next[0]));
                         }
+                    }
+                    if execution.mtp_calibrate {
+                        calibration.observe(score, guess == next[0]);
                     }
                     if track_first && first_window.tracks(score, execution.mtp_weak_window) {
                         first_window.scalar_result(guess == next[0], proposal_elapsed + elapsed);

@@ -2,6 +2,8 @@
 //! Only hit counts and draft probabilities are needed. No token IDs.
 #[path = "../src/bin/qrox/rejection.rs"]
 mod rejection;
+#[path = "../src/bin/qrox/calibration.rs"]
+mod calibration;
 use std::io::{self, BufRead};
 
 #[derive(Debug)]
@@ -141,11 +143,30 @@ fn replay_policy(
     first: f32,
     reject_pct: u8,
 ) -> Stats {
+    replay_feedback(rows, cap, extend, keep, threshold, first, reject_pct, false).0
+}
+
+// Count opportunities only at positions the policy actually visits. A short
+// verification can visit overlapping prefixes. These are not unique tokens.
+fn replay_feedback(
+    rows: &[Row],
+    cap: usize,
+    extend: f32,
+    keep: f32,
+    threshold: f32,
+    first: f32,
+    reject_pct: u8,
+    calibrate: bool,
+) -> (Stats, usize, usize) {
+    let mut history = calibration::Calibration::default();
+    let (mut missed, mut wasted) = (0, 0);
     let mut rejection = rejection::Rejection::default();
     let mut stats = Stats::default();
     let mut pos = 0;
     while pos < rows.len() {
         let row = &rows[pos];
+        let gates = [first, extend, keep];
+        let [first, extend, keep] = if calibrate { history.adjust(gates) } else { gates };
         let first = first.max(rejection.take_floor(reject_pct));
         let mut live = 0;
         for &mass in row.prefix.iter().take(cap.min(rows.len() - pos - 1)) {
@@ -167,13 +188,19 @@ fn replay_policy(
         stats.rejected += usize::from(row.hits < live);
         let rescue = fork && row.hits == 0 && row.rank == 2;
         let hits = live.min(row.hits) + usize::from(rescue);
+        let available = cap.min(rows.len() - pos - 1);
+        if calibrate && available > 0 {
+            history.observe(row.prefix[0], row.hits > 0);
+        }
+        missed += row.hits.min(available).saturating_sub(live);
+        wasted += live.saturating_sub(row.hits);
         rejection.verified(live, hits);
         for slot in &mut stats.accepted[..hits] {
             *slot += 1;
         }
         pos += 1 + hits;
     }
-    stats
+    (stats, missed, wasted)
 }
 
 // Keep the prefix with the largest expected savings over scalar decoding.
@@ -518,17 +545,15 @@ fn main() {
                 let reject_pct =
                     std::env::var("QROX_MTP_REJECT_PCT").map_or(0, |s| s.parse::<u8>().unwrap());
                 assert!(reject_pct <= 100);
-                let stats = replay_policy(
-                    &rows,
-                    5,
-                    f32::from(extend) / 100.,
-                    f32::from(keep) / 100.,
-                    0.,
-                    f32::from(first) / 100.,
-                    reject_pct,
-                );
-                let cost = stats.cost(&ms, draft, recovery);
-                println!("tail_cap=5 first={first} extend={extend} keep={keep} simulated_ms={cost:.2} reject_pct={reject_pct} {stats:?}");
+                for calibrate in [false, true] {
+                    let (stats, missed, wasted) = replay_feedback(
+                        &rows, 5, f32::from(extend) / 100., f32::from(keep) / 100.,
+                        0., f32::from(first) / 100., reject_pct, calibrate,
+                    );
+                    let cost = stats.cost(&ms, draft, recovery);
+                    let label = if calibrate { "feedback_cap" } else { "tail_cap" };
+                    println!("{label}=5 first={first} extend={extend} keep={keep} simulated_ms={cost:.2} reject_pct={reject_pct} {stats:?} missed={missed} wasted={wasted}");
+                }
             }
             for (cap, fork) in [(0, 0), (1, 0), (2, 0), (2, 75), (3, 0), (4, 0), (5, 0)] {
                 let stats = simulate_leaf(&rows, cap, 0.95, 0.80, fork as f32 / 100.);
@@ -635,6 +660,21 @@ mod tests {
                 prefix: vec![1.; 5.min(hits.len() - i)],
             })
             .collect()
+    }
+
+    #[test]
+    fn feedback_charges_scalar_bypass_and_learns_only_after_verification() {
+        // First proposal misses at .72, raising the .70 floor to .76.
+        // The second would hit at .74 but is bypassed. Its label lowers
+        // the next floor to .7383, so the third .74 is verified.
+        let mut trace = rows(&[0, 1, 1, 0]);
+        for (r, mass) in trace.iter_mut().zip([0.72, 0.74, 0.74]) {
+            r.prefix.fill(mass);
+        }
+        let (stats, missed, wasted) = replay_feedback(&trace, 5, 0.8, 0.7, 0., 0.7, 0, true);
+        assert_eq!(stats.widths, [1, 2, 0, 0, 0, 0]);
+        assert_eq!((stats.scored, stats.rejected, missed, wasted), (3, 1, 1, 1));
+        assert_eq!(stats.cost(&[10., 15., 20., 25., 30., 35.], 2., 1.), 47.);
     }
 
     #[test]

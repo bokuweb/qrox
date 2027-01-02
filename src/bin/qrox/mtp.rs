@@ -826,6 +826,12 @@ fn compact_tail_only_relaxes_shortlist_continuations() {
 }
 
 impl Confidence {
+    pub fn calibrated(mut self, history: &super::calibration::Calibration) -> Self {
+        [self.first, self.extend, self.keep, self.deep] =
+            history.adjust([self.first, self.extend, self.keep, self.deep]);
+        self
+    }
+
     // Only the draft changes. Every retained position still needs verification.
     fn for_rows(mut self, sparse: bool) -> Self {
         if self.compact_tail && !sparse {

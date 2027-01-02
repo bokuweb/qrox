@@ -7079,3 +7079,31 @@ for n in 4 6 2 4 6 2 4 6 2; do
   RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_busy_flat_two -- --ignored --nocapture
 done
 ```
+
+### 先頭候補の予測誤差で下書き長を調整する試験
+
+`QROX_MTP_CALIBRATE=1` は生成ごとに直近8回の先頭候補の確信度から
+実際の一致（1 または 0）を引き、合計を12で割って各しきい値に加える。
+下書きを見送った場合も通常生成で答えが判明してから更新する。
+0 と 1 の固定設定は動かさない。既定はオフ。
+
+全語彙の自由生成ログ5件を先頭70%、延長80%、保持70%で再生。
+各経路が訪れた位置で、検証して捨てた列は41→21、見送った一致候補は113→124。
+後者は複数位置で重複し得る。幅1〜6の費用を42.75,69.56,92.89,123.19,149.47,162.20 ms、
+下書きと復元を3,1 msとした推定合計は14.60→14.11秒。JSON転記1件は両方1.87秒。
+これは実行時間の実測ではない。以下は2ビットの下書き候補選択で実モデルを測る手順。
+
+```sh
+for p in story bakery; do
+  QROX_POLICY_ORDER=ABBA QROX_THREADS=4 QROX_COMPARE_CALIBRATE=1 \
+  QROX_MTP_LIVE_RUN=1 QROX_Q8_EVEN=1 bash benches/mtp_policy.sh "$model" \
+    profiles/m1-qwen4/$p.ids profiles/m1-qwen4/$p-q6-greedy.ids 70,80,70
+done
+```
+
+M1 Pro、単独生成。Aが固定、Bが補正。story は全4回とも標準版の64 IDに一致。
+採択は26→25、検証呼び出しは36→37、先頭の見送りは12→14。
+生成速度は実行順で3.022、10.699、9.986、11.244 tok/s。
+初回を含め変動が大きく、実効速度の改善は確認できない。
+bakery は最初のAで標準版の6個目と一致せず比較から除いた。
+従来から分岐する入力で、今回の補正による変化は判定できない。
