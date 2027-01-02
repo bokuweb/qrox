@@ -18,6 +18,12 @@ pub(crate) mod memo;
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static REUSE_CONV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static CONV_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Only the caller owns these rows. Take before spawning channel work and
+    // return after all heads finish. Neither the journal nor history borrows them.
+    static CONV_ROWS: [std::cell::Cell<Vec<f32>>; 3] =
+        const { [const { std::cell::Cell::new(Vec::new()) }; 3] };
     pub(super) static JOIN_BA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BA_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -359,11 +365,22 @@ impl Layer {
         // The journal retains all projected rows for rollback. Only transpose
         // the live columns, with one worker owning each channel history.
         let (qkv, gates) = rows.split_at(8192);
+        let reuse = REUSE_CONV.get();
         let mut inputs: [Input; 6] = std::array::from_fn(|i| {
             if i < N {
                 self.make_input(
                     bas.map(|r| r[i]),
-                    vec![0.; 8192],
+                    if reuse {
+                        // Both window modes overwrite every channel before reading it.
+                        let mut row = CONV_ROWS.with(|pool| pool[i].take());
+                        if row.len() == 8192 && PAIR_PROFILE.get().is_some() {
+                            CONV_REUSES.set(CONV_REUSES.get() + 1);
+                        }
+                        row.resize(8192, 0.);
+                        row
+                    } else {
+                        vec![0.; 8192]
+                    },
                     gates.iter().map(|r| r[i]).collect(),
                 )
             } else {
@@ -2244,6 +2261,13 @@ impl Layer {
                 packed
             };
 
+            if matches!(steps, 2 | 3) && INPUT_PAIR.get() && REUSE_CONV.get() {
+                CONV_ROWS.with(|pool| {
+                    for (slot, input) in pool.iter().zip(inputs).take(steps) {
+                        slot.set(input.qkv);
+                    }
+                });
+            }
             #[cfg(feature = "runtime")]
             if sequential && caches[0].recording {
                 // Keep the gate initialized only for the reusable pair buffer.
@@ -2577,7 +2601,23 @@ fn fused_convolution_and_packing_match_each_step() {
                     assert_eq!(pair_history.past, full_history.past);
                     let (rows, z) = reused.split_at(8192);
                     let mut borrowed_history = before.history.clone();
+                    // A reused row contains a previous layer's activations. Poison
+                    // every lane to catch a partial overwrite in either window mode.
+                    let prior = REUSE_CONV.replace(true);
+                    let mut buffers = [std::ptr::null(); 3];
+                    CONV_ROWS.with(|pool| {
+                        for i in 0..width {
+                            let row = vec![f32::NAN; 8192];
+                            buffers[i] = row.as_ptr();
+                            pool[i].set(row);
+                        }
+                    });
                     let short = layer.temporal_inputs(&mut borrowed_history, &bas, rows, width);
+                    REUSE_CONV.set(prior);
+                    for i in 0..width {
+                        assert_eq!(short[i].qkv.as_ptr(), buffers[i]);
+                        assert_eq!(short[i].qkv, expected[i].qkv);
+                    }
                     assert_eq!(borrowed_history.past, full_history.past);
                     assert!(short.iter().all(|input| input.z.is_empty()));
                     let reference = layer.direct_heads(&mut draft, &pair, width);

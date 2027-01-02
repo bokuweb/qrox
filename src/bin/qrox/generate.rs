@@ -811,6 +811,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let reuse_conv = flags("QROX_GDN_REUSE_CONV", "0")?;
     let reuse_pair = flags("QROX_GDN_REUSE_PAIR", "0")?;
     let join_ba_flags = flags("QROX_GDN_JOIN_BA", "0")?;
     let borrow_z_flags = flags("QROX_GDN_BORROW_Z", "0")?;
@@ -2255,6 +2256,8 @@ pub fn run(
             gdn::INPUT_PAIR.set(input_pair);
             gdn::BORROW_Z.set(borrow_z);
             gdn::BORROW_Z_CALLS.set(0);
+            gdn::REUSE_CONV.set(reuse_conv[round % reuse_conv.len()]);
+            gdn::CONV_REUSES.set(0);
             gdn::REUSE_PAIR.set(reuse_pair[round % reuse_pair.len()]);
             gdn::QUAD_ROWS.set(quad);
             gdn::PAIR_ROWS.set(pair);
@@ -3032,6 +3035,8 @@ pub fn run(
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");
             println!("gdn_borrow_z={borrow_z} calls={borrowed}");
             println!("gdn_pair_reuses={reuses}");
+            let rows: usize = pool.broadcast(|_| gdn::CONV_REUSES.take()).into_iter().sum();
+            println!("gdn_reuse_conv={} rows={rows}", reuse_conv[round % reuse_conv.len()]);
             let [(ni, ti), (no, to), (ns, ts), (nc, tc), (n3, t3)] = totals;
             println!("gdn_conv3_calls={n3} conv3_ms={:.3}", t3.as_secs_f64() * 1e3);
             println!(
