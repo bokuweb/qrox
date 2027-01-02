@@ -7144,7 +7144,18 @@ fn profile_pair_layers() {
         .collect();
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
     let ablate = std::env::var_os("QROX_PAIR_ABLATE").is_some();
-    let label = if ablate { "heap_direct_stackcopy_stack" } else { "split_stack_flat_local" };
+    let scaling = std::env::var_os("QROX_PAIR_SCALING").is_some();
+    assert!(!(ablate && scaling));
+    let label = if scaling {
+        "unsplit_singles_heap_stack"
+    } else if ablate {
+        "heap_direct_stackcopy_stack"
+    } else {
+        "split_stack_flat_local"
+    };
+    if scaling {
+        pool.broadcast(|_| Q6_BLOCKS4.set(true));
+    }
     for shared in [0, 2, 4, 8] {
         let mut jobs = Vec::new();
         for i in 0..shared {
@@ -7169,17 +7180,21 @@ fn profile_pair_layers() {
                 }
                 let start = Instant::now();
                 pool.install(|| {
-                    LIVE_GROUP_SPLIT.set(4);
-                    LIVE_STACK_PAIR.set(if ablate { mode >= 2 } else { mode != 0 });
-                    LIVE_FLAT_TWO.set(!ablate && mode == 2);
-                    LIVE_QUEUE_LOCAL.set(if !ablate && mode == 3 { 2 } else { 0 });
+                    LIVE_GROUP_SPLIT.set(if scaling && mode < 2 { 0 } else { 4 });
+                    LIVE_STACK_PAIR.set(match (scaling, ablate) {
+                        (true, _) => mode == 3,
+                        (_, true) => mode >= 2,
+                        _ => mode != 0,
+                    });
+                    LIVE_FLAT_TWO.set(!scaling && !ablate && mode == 2);
+                    LIVE_QUEUE_LOCAL.set(if !scaling && !ablate && mode == 3 { 2 } else { 0 });
                     for (experts, dst) in weights.chunks_exact(16).zip(out[mode].chunks_exact_mut(16)) {
                         let (pairs, singles) = dst.split_at_mut(2 * shared);
                         let (both, one) = jobs.split_at(2 * shared);
                         let groups = both.chunks_exact(2).zip(pairs.chunks_exact_mut(2))
                             .chain(one.chunks_exact(1).zip(singles.chunks_exact_mut(1)))
                             .collect();
-                        dispatch_groups(groups, experts, &inputs, false, false, false, true);
+                        dispatch_groups(groups, experts, &inputs, false, false, false, !scaling || mode != 0);
                     }
                 });
                 if round >= 4 {

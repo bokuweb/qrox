@@ -1764,7 +1764,10 @@ pub fn run(
         let compact_pair = trim_residual && compact_flags[round % compact_flags.len()];
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
-        let stack_pair = group_split == 4 && stack_pairs[round % stack_pairs.len()];
+        // Only the four-worker AMD one-draft layout was profiled.
+        // auto_split excludes every explicit pair layout, including opt-outs.
+        let stack_pair = (split && amd_q6_mtp && use_mtp)
+            || (group_split == 4 && stack_pairs[round % stack_pairs.len()]);
         let queue_local = queue_limits[round % queue_limits.len()];
         let flat_two = live_split && flat_two_flags[round % flat_two_flags.len()];
         let down8 = live_split && down8_flags[round % down8_flags.len()];
