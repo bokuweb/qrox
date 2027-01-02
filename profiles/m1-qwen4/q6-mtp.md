@@ -6281,3 +6281,40 @@ GDN が 4315 ms と 1609 ms で、処理時間の差が大きい。検証回数�
 
 story では B の 3 回とも mtp_plan_panel_batches=0。全 6 回で標準版の
 64 ID と一致し、転記候補のない入力では通常の MTP に戻ることを確認した。
+
+### 2位置のExpert検証でdownを一括配分する実験
+
+`QROX_MTP_FLAT_TWO=1` は `QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4` の
+2位置で、全Expertのgate/upと中間量子化が終わってからdownの各512行を配る。
+同じExpertを使う2位置は同じ重みを読む。位置が逆順または重複なら従来経路を使う。
+既定は無効。比較は両群とも `QROX_MTP_STACK_PAIR=1`。
+
+[AMD EPYC 9V74、4スレッドの合成測定](https://github.com/bokuweb/qrox/actions/runs/53231309917)。
+Q5_KとQ6_Kのgate/up、Q6_Kのdown。各位置8 Expert、重み8セットを巡回。
+各セットで前後を入れ替え、準備4組を除く32組の中央値。全出力がビット一致。
+共有数は合成入力で指定した値で、実モデルのルーティングの変更は行っていない。
+
+| 共通Expert数 | 従来 µs | 一括 µs | 従来時間÷一括時間 |
+|---:|---:|---:|---:|
+| 0 | 1020.1 | 1028.5 | 0.992 |
+| 4 | 843.4 | 863.4 | 0.977 |
+| 8 | 578.7 | 593.2 | 0.975 |
+
+M1 Pro CPU 6スレッド、実モデルUD-Q6_K、単独greedy、64トークン。
+初回を除くABBA BAABの各4回の中央値。各入力9回すべてで基準IDと一致。
+投機の先頭から各深さで採択した数はstoryで24/4/1/0/0、variableで13/10/9/9/9。
+一括経路の実行回数は各回920と120、対照ではいずれも0。
+
+| 入力 | 2位置Expert ms 従来→一括 | 本体検証 ms 従来→一括 | tok/s 従来→一括 |
+|---|---:|---:|---:|
+| story | 523.85 → 644.34 | 2311.55 → 2816.18 | 20.54 → 17.47 |
+| variable | 88.79 → 62.60 | 2089.17 → 1689.97 | 26.23 → 32.17 |
+
+variableの対照でdecodeのmajor faultが最大32,456回。2位置Expert以外の
+時間差も大きく、速度差を一括配分の効果とみなせない。storyとAMD合成で
+改善せず、既定経路を維持した。c8a.8xlargeでの実生成は未測定。
+
+```sh
+RAYON_NUM_THREADS=4 RUSTFLAGS='-C target-cpu=native' cargo test --release --locked --bin qrox profile_flat_two -- --ignored --nocapture
+QROX_COMPARE_FLAT_TWO=1 QROX_THREADS=6 bash benches/mtp_direct_group.sh "$model"
+```
