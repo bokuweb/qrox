@@ -7271,3 +7271,27 @@ Head16、Lanes、Lanes、Head16 の順でパック時間と生成速度を表示
 ```sh
 QROX_THREADS=32 bash benches/head_lanes.sh "$model" "$prompt_ids" "$llama_greedy_ids"
 ```
+
+### MTPの2位置を同じ語彙重みで採点する
+
+[Actions EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/53257190880)
+で同じ合成試験を2位置にも拡張した。4スレッド、248320行、幅2048、
+各18入力のうち最後の15回の中央値。単位は1呼び出しあたりのms。
+
+|位置数|未パック|Head16|Lanes|
+|---|---:|---:|---:|
+|1|21.339|15.146|14.999|
+|2|17.528|28.986|15.650|
+
+2位置では未パック比で10.7%短縮。Head16は2位置で未パックより遅かった。
+各方式の選択IDは一致し、別の単体試験でHead16との全スコアのビット一致も確認した。
+1位置と2位置の未パックは別の実装。c8aでの実モデル生成への効果は未測定。
+
+次の試験では同一プロセスでLanesを一度用意し、2位置の採点だけを
+未パック、Lanes、Lanes、未パックの順に切り替える。各回に2位置の呼び出しが
+あり、標準版の生成IDと一致することを要求する。trimmed_head_width=2 の時間は
+出力層の混合と入力の量子化を含む。3位置以上のため元の重みも保持する。
+
+```sh
+QROX_COMPARE_HEAD_LANES=1 QROX_THREADS=32 bash benches/mtp_policy.sh "$model" "$prompt_ids" "$llama_greedy_ids" 70,80,70
+```

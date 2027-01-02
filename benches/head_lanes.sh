@@ -16,7 +16,7 @@ export QROX_HEAD16=1 QROX_HEAD_PANEL6=0 QROX_TILED_HEAD=1
 for layout in 0 1 1 0; do
     QROX_HEAD_LANES=$layout "$bin" "$model" --generate "$prompt" >"$work/run"
     if ((layout)); then key=head_lanes; else key=head16; fi
-    grep -E "^(${key})_pack_ms=.* ${key}_bytes=540344320( pair_lanes=false)?$" "$work/run"
+    grep -E "^(${key})_pack_ms=.* ${key}_bytes=540344320$" "$work/run"
     sed -n 's/^seq=0 ids=\[\([0-9, ]*\)\]$/\1/p' "$work/run" |
         awk -F ', *' '{for(i=1;i<=NF;i++)print $i}' >"$work/got"
     if ! cmp -s "$work/ref" "$work/got"; then

@@ -1325,10 +1325,8 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let unroll_heads = flags("QROX_MTP_UNROLL_HEAD", "0")?;
-    let [pair_lanes] = flags("QROX_HEAD_LANES_PAIR", "0")?
-        .try_into()
-        .map_err(|_| invalid())?;
-    if pair_lanes && (!head_lanes || pair_head != 0 || unroll_heads.contains(&true)
+    let pair_lanes = flags("QROX_HEAD_LANES_PAIR", "0")?;
+    if pair_lanes.contains(&true) && (!head_lanes || pair_head != 0 || unroll_heads.contains(&true)
         || reject_head.contains(&true) || flash_reject.contains(&true))
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
@@ -1703,7 +1701,7 @@ pub fn run(
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        pair_lanes,
+        pair_lanes: false,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -2991,6 +2989,8 @@ pub fn run(
             }
 
             if head_lanes {
+                model.pair_lanes = pair_lanes[round % pair_lanes.len()];
+                println!("head_lanes_pair={}", model.pair_lanes);
                 if model.head_lanes.is_none() {
                     use rayon::prelude::*;
                     if model.out.width != 2048 || model.out.blocks.len() != 248320 * 64 {
@@ -3002,7 +3002,7 @@ pub fn run(
                             .map(|rows| qrox::q8::Lanes::transpose(&qrox::q8::Head16::pack(rows)))
                             .collect::<Vec<_>>()
                     });
-                    println!("head_lanes_pack_ms={:.2} head_lanes_bytes={} pair_lanes={pair_lanes}",
+                    println!("head_lanes_pack_ms={:.2} head_lanes_bytes={}",
                         start.elapsed().as_secs_f64() * 1e3,
                         std::mem::size_of_val(panels.as_slice()));
                     model.head_lanes = Some(panels);

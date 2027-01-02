@@ -9,7 +9,12 @@ export QROX_PREDICT=$(awk '{n+=NF} END {print n+0}' "$QROX_EXPECT_IDS")
 ((QROX_PREDICT >= 2))
 a=${4:-0,95,80}
 b=${5:-0,95,55}
-if [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_HEAD_LANES:-0} == 1 ]]; then
+    [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 0 ]] || exit 2
+    b=$a
+    export QROX_HEAD16=1 QROX_HEAD_LANES=1 QROX_HEAD_PANEL6=0 QROX_DRAFT_HEAD2=1
+    export QROX_HEAD_LANES_PAIR=0,1,1,0
+elif [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 1 ]]; then
     [[ ${QROX_COMPARE_CALIBRATE:-0} == 0 ]] || exit 2
     a=${4:-50,95,80}
     b=$a
@@ -73,6 +78,19 @@ export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+if [[ ${QROX_COMPARE_HEAD_LANES:-0} == 1 ]]; then
+    awk '
+        /^head_lanes_pair=/ {
+            if (++settings != n+1 || $0 != "head_lanes_pair=" ((n==1 || n==2) ? "true" : "false")) bad=1
+        }
+        /^trimmed_head_width=2 / {
+            if (++samples != n+1 || $2 !~ /^calls=[1-9][0-9]*$/) bad=1
+        }
+        /^seq=0 ids=/ { if (++n != settings || n != samples) bad=1 }
+        END { exit bad || n != 4 || samples != 4 || settings != 4 }
+    ' "$work/run" || { echo "missing pair samples or wrong lane layout order" >&2; exit 1; }
+    grep -E '^(head_lanes_pair=|trimmed_head_width=2 )' "$work/run"
+fi
 if [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 1 ]]; then
     awk -v pattern="$QROX_MTP_PAIR_PRICE" '
         BEGIN { split(pattern, enabled, ",") }
