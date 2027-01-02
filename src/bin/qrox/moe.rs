@@ -7124,3 +7124,69 @@ fn profile_two_schedules(half: bool, busy: bool, queue: bool) {
         );
     }
 }
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "stream five layers per schedule and check every routed output"]
+fn profile_pair_layers() {
+    let (q, _) = fixture(14, 210, (14, 210), 42);
+    let mut r = q;
+    r.rotate_left(1);
+    let inputs = [q, r];
+    // A layer has one gate/up format across all its routed experts.
+    // Five layers preserve the model's 24:16 ratio and keep even the
+    // fully shared trial larger than a single EPYC CCD's L3.
+    let weights: Vec<_> = (0..80)
+        .map(|i| {
+            let (kind, size) = if i / 16 % 2 == 0 { (14, 210) } else { (13, 176) };
+            fixture(kind, size, (14, 210), i).1
+        })
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    for shared in [0, 2, 4, 8] {
+        let mut jobs = Vec::new();
+        for i in 0..shared {
+            jobs.extend([(i, i), (i, i + 8)]);
+        }
+        for i in shared..8 {
+            jobs.extend([(i, i), (i + 8, i + 8)]);
+        }
+        let mut times = [const { Vec::new() }; 4];
+        let mut out = vec![vec![[0.; 2048]; 80]; 4];
+        for round in 0..20 {
+            for offset in 0..4 {
+                let mode = (round + offset) % 4;
+                out[mode].as_flattened_mut().fill(f32::NAN);
+                let start = Instant::now();
+                pool.install(|| {
+                    LIVE_GROUP_SPLIT.set(4);
+                    LIVE_STACK_PAIR.set(mode != 0);
+                    LIVE_FLAT_TWO.set(mode == 2);
+                    LIVE_QUEUE_LOCAL.set(if mode == 3 { 2 } else { 0 });
+                    for (experts, dst) in weights.chunks_exact(16).zip(out[mode].chunks_exact_mut(16)) {
+                        let (pairs, singles) = dst.split_at_mut(2 * shared);
+                        let (both, one) = jobs.split_at(2 * shared);
+                        let groups = both.chunks_exact(2).zip(pairs.chunks_exact_mut(2))
+                            .chain(one.chunks_exact(1).zip(singles.chunks_exact_mut(1)))
+                            .collect();
+                        dispatch_groups(groups, experts, &inputs, false, false, false, true);
+                    }
+                });
+                if round >= 4 {
+                    times[mode].push(start.elapsed().as_secs_f64() * 1e6 / 5.);
+                }
+            }
+            for mode in 1..4 {
+                assert!(out[0].as_flattened().iter().zip(out[mode].as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+                    "shared={shared} mode={mode} round={round}");
+            }
+        }
+        let us = times.map(|mut samples| {
+            samples.sort_unstable_by(f64::total_cmp);
+            (samples[7] + samples[8]) / 2.
+        });
+        println!("pair_layers threads={} shared={shared} split_stack_flat_local_us={us:.1?}",
+                 pool.current_num_threads());
+    }
+}

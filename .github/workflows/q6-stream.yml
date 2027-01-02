@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      pair_layers:
+        description: Compare two-position expert schedules over five mixed Q6/Q5 layers
+        type: boolean
+        default: false
       kernel_only:
         description: Compare Q6 projections on any VNNI CPU, without full FFN tests
         type: boolean
@@ -112,6 +116,14 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then
             echo "::notice::Skipped measurements (AVX-512 VNNI unavailable)"
+            exit 0
+          fi
+          if [[ "${{ inputs.pair_layers }}" == true ]]; then
+            export RUSTFLAGS="-C target-cpu=native"
+            for n in 4 2 4; do
+              RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_pair_layers -- --ignored --nocapture | tee pair.log
+              test "$(grep -c '^pair_layers threads=' pair.log)" -eq 4
+            done
             exit 0
           fi
           if [[ "${{ inputs.kernel_only }}" == true ]]; then
