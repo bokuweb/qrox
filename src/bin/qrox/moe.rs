@@ -147,10 +147,21 @@ fn pack_activation(x: &[f32; 256], scale: f32) -> Input {
     result
 }
 
-fn select(mut logits: [(usize, f32); 256]) -> [(usize, f32); 8] {
-    logits.select_nth_unstable_by(8, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut top: [(usize, f32); 8] = logits[..8].try_into().unwrap();
-    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+// Descending f32::total_cmp and ascending expert ID in a single key.
+// Keep the original score for softmax, including signed zeros.
+fn top_indices(scores: &[f32; 256]) -> [usize; 8] {
+    let mut keys: [u64; 256] = std::array::from_fn(|i| {
+        let bits = scores[i].to_bits();
+        let mask = ((bits as i32 >> 31) as u32) | 0x8000_0000;
+        (u64::from(!(bits ^ mask)) << 32) | i as u64
+    });
+    keys.select_nth_unstable(7);
+    keys[..7].sort_unstable();
+    std::array::from_fn(|i| keys[i] as u8 as usize)
+}
+
+fn select(scores: [f32; 256]) -> [(usize, f32); 8] {
+    let mut top = top_indices(&scores).map(|i| (i, scores[i]));
     let max = top[0].1;
     let sum = top
         .iter_mut()
@@ -173,7 +184,7 @@ pub(super) fn route(w: &[f32], x: &[f32; 2048]) -> [(usize, f32); 8] {
                 partial[j] += a[j] * b[j];
             }
         }
-        (i, partial.iter().sum())
+        partial.iter().sum()
     }))
 }
 // Keep the same eight accumulation lanes as route(). Assign complete rows
@@ -190,7 +201,7 @@ fn route_rows<const N: usize>(w: &[f32], x: [&[f32; 2048]; N]) -> [[(usize, f32)
         .for_each(|(dst, row)| {
             *dst = std::array::from_fn(|i| crate::qsa::dot(row, x[i]));
         });
-    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+    std::array::from_fn(|i| select(std::array::from_fn(|j| scores[j][i])))
 }
 // Reuse one 8-lane input across four rows for decode, or one weight
 // across six inputs. Keep the reduction and rounding of route().
@@ -283,7 +294,7 @@ fn paired_router<const R: usize>(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f
             // SAFETY: both instruction sets checked before dispatch.
             out.copy_from_slice(&unsafe { paired_logits(rows, x) });
         });
-    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+    std::array::from_fn(|i| select(std::array::from_fn(|j| scores[j][i])))
 }
 
 #[cfg(all(feature = "runtime", target_arch = "x86_64"))]
@@ -346,7 +357,7 @@ fn compact_rows<const R: usize, const OLD: bool>(
             // AVX2 is checked before parallel dispatch. Each row has 256 full vectors.
             out.copy_from_slice(&unsafe { compact_dot6::<R, OLD>(rows, x) });
         });
-    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+    std::array::from_fn(|i| select(std::array::from_fn(|j| scores[j][i])))
 }
 
 #[cfg(all(feature = "runtime", target_arch = "x86_64"))]
@@ -438,7 +449,7 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
                 dst[r] = std::array::from_fn(|i| acc[r][i].iter().sum());
             }
         });
-    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+    std::array::from_fn(|i| select(std::array::from_fn(|j| scores[j][i])))
 }
 
 #[cfg(feature = "runtime")]
@@ -2944,8 +2955,66 @@ pub fn profile(
     Ok((ids.map(|v| v.0), reference))
 }
 #[test]
+fn packed_router_keeps_total_order() {
+    let check = |scores: [f32; 256]| {
+        let mut ids: [usize; 256] = std::array::from_fn(|i| i);
+        ids.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        assert_eq!(top_indices(&scores), ids[..8]);
+    };
+    check([0.; 256]);
+    check(std::array::from_fn(|i| if i >= 248 { 0. } else { -0. }));
+    let mut special = [f32::NEG_INFINITY; 256];
+    special[248..].copy_from_slice(&[
+        f32::NAN, -f32::NAN, f32::INFINITY, -0., 0., 1., -1., f32::from_bits(0x7fc00001),
+    ]);
+    check(special);
+    let mut seed = 123u32;
+    for _ in 0..128 {
+        check(std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f32::from_bits(seed)
+        }));
+    }
+}
+
+#[test]
+#[ignore = "synthetic router selection benchmark"]
+fn profile_router_selection() {
+    fn original(scores: &[f32; 256]) -> [usize; 8] {
+        let mut logits: [(usize, f32); 256] = std::array::from_fn(|i| (i, scores[i]));
+        let cmp = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        logits.select_nth_unstable_by(8, cmp);
+        logits[..8].sort_unstable_by(cmp);
+        std::array::from_fn(|i| logits[i].0)
+    }
+    let mut seed = 123u32;
+    let rows: Vec<[f32; 256]> = (0..2048).map(|_| std::array::from_fn(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as i32 as f32 * 1e-9
+    })).collect();
+    for row in &rows {
+        assert_eq!(original(row), top_indices(row));
+    }
+    let paths = [original, top_indices];
+    let mut times = [[0; 11]; 2];
+    for trial in 0..11 {
+        for i in [trial % 2, 1 - trial % 2] {
+            let start = Instant::now();
+            for row in &rows {
+                black_box(paths[i](black_box(row)));
+            }
+            times[i][trial] = start.elapsed().as_nanos() / rows.len() as u128;
+        }
+    }
+    println!("router_selection_ns={:?}", times.map(|mut t| {
+        t.sort_unstable();
+        t[5]
+    }));
+}
+
+#[test]
 fn tie_and_scale() {
-    let top = select(std::array::from_fn(|i| (i, 1000.)));
+    let top = select([1000.; 256]);
     assert_eq!(top, std::array::from_fn(|i| (i, 0.125)));
     assert_eq!(quant(&[0.; 256]).sums, [0; 16]);
     let mut x = [0.; 256];
@@ -2959,7 +3028,7 @@ fn tie_and_scale() {
 
 #[test]
 fn normalized_top_eight() {
-    let top = select(std::array::from_fn(|i| (i, i as f32)));
+    let top = select(std::array::from_fn(|i| i as f32));
     assert_eq!(top.map(|v| v.0), [255, 254, 253, 252, 251, 250, 249, 248]);
     assert!((top.iter().map(|v| v.1).sum::<f32>() - 1.).abs() < 1e-6);
     assert!((top[0].1 / top[1].1 - std::f32::consts::E).abs() < 1e-6);
