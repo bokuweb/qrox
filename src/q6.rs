@@ -1732,7 +1732,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
                 two_stream::<K, N, M, 4, false, true, false, false, DIST, STEP, false, false>(w, x.each_ref(), out)
             }
         }
-        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 19] = [
+        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 20] = [
             matvec_group::<K, R, N>,
             fold::<K, R, N, M, 0, false, false>,
             fold::<K, R, N, M, 0, false, true>,
@@ -1758,8 +1758,9 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             |w, x, y| two_layout::<K, N, M, 2, false, true, true, true>(
                 w, x.each_ref(), y.each_mut().map(|r| r.as_mut_slice()),
             ),
+            ahead::<K, R, N, M, 16, 64>,
         ];
-        let modes = &modes[..if N == 2 { 19 } else { 9 }];
+        let modes = &modes[..if N == 2 { 20 } else { 9 }];
         let mut y = [[0.; R]; N];
         let mut reference = y;
         for w in data.chunks_exact(size) {
@@ -1788,30 +1789,39 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
                 } else {
                     (if K == 8 { 2 } else { 5 }, 16, "aligned")
                 };
-                let mut ratios = [0u128; 31];
-                for r in 0..34 {
-                    let mut elapsed = [0u128; 2];
-                    for j in [0, 1, 1, 0] {
-                        let side = j ^ (r & 1);
-                        let f = modes[[base, candidate][side]];
-                        let start = Instant::now();
-                        for i in 0..128 {
-                            let offset = (i % count) * size;
-                            assert!(f(black_box(&data[offset..offset + size]), black_box(&x), &mut y));
-                            black_box(&y);
+                let mut compare = |candidate: usize, label: &str| {
+                    let mut ratios = [0u128; 31];
+                    for r in 0..34 {
+                        let mut elapsed = [0u128; 2];
+                        for j in [0, 1, 1, 0] {
+                            let side = j ^ (r & 1);
+                            let f = modes[[base, candidate][side]];
+                            let start = Instant::now();
+                            for i in 0..128 {
+                                let offset = (i % count) * size;
+                                assert!(f(black_box(&data[offset..offset + size]), black_box(&x), &mut y));
+                                black_box(&y);
+                            }
+                            elapsed[side] += start.elapsed().as_nanos();
                         }
-                        elapsed[side] += start.elapsed().as_nanos();
+                        if r >= 3 {
+                            ratios[r - 3] = elapsed[0] * 10000 / elapsed[1];
+                        }
                     }
-                    if r >= 3 {
-                        ratios[r - 3] = elapsed[0] * 10000 / elapsed[1];
+                    ratios.sort_unstable();
+                    std::println!("q6_pair_abba K={K} count={count} base_over_{label}_bp={}/{}/{} wins={}/31",
+                        ratios[7], ratios[15], ratios[23], ratios.iter().filter(|&&x| x > 10000).count());
+                };
+                compare(candidate, label);
+                if K == 2 && std::env::var_os("QROX_PAIR_DOWN_PREFETCH").is_some() {
+                    assert_eq!(base, 5);
+                    for (index, name) in [(12, "pf4"), (13, "pf8"), (19, "pf16"), (15, "sparse8")] {
+                        compare(index, name);
                     }
                 }
-                ratios.sort_unstable();
-                std::println!("q6_pair_abba K={K} count={count} base_over_{label}_bp={}/{}/{} wins={}/31",
-                    ratios[7], ratios[15], ratios[23], ratios.iter().filter(|&&x| x > 10000).count());
                 continue;
             }
-            let mut times = [[0u128; 15]; 19];
+            let mut times = [[0u128; 15]; 20];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1836,7 +1846,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             });
             std::println!(
                 "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4{extra} ns={ns:?}",
-                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8,aligned,early,packed_g2" } else { "" },
+                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8,aligned,early,packed_g2,pf16" } else { "" },
                 ns = &med[..modes.len()],
                 label = if N == 2 { "pair" } else { "triple" }
             );
