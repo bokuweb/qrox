@@ -3683,6 +3683,130 @@ mod panel_reduce {
         }
     }
 
+    // One dword of each of 16 rows per vector. Each accumulator keeps one
+    // of the original eight dot-product lanes, with no scale permutation.
+    #[repr(C, align(64))]
+    struct Lanes<const B: usize> {
+        values: [[[u8; 64]; 8]; B],
+        scales: [[[u8; 2]; 16]; B],
+    }
+    impl<const B: usize> Lanes<B> {
+        fn transpose(p: &Panel16<B>) -> Self {
+            let mut out = Self {
+                values: [[[0; 64]; 8]; B],
+                scales: p.scales,
+            };
+            for (row, dst) in p.pairs.iter().zip(&mut out.values) {
+                for (r, src) in row
+                    .iter()
+                    .flat_map(|pair| pair.chunks_exact(32))
+                    .enumerate()
+                {
+                    for (v, d) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        v[r * 4..r * 4 + 4].copy_from_slice(d);
+                    }
+                }
+            }
+            out
+        }
+
+        fn score(&self, x: &[Single; B], out: &mut [f32; 16]) {
+            use core::arch::x86_64::*;
+            // Each load spans exactly one scale row, input dword or weight vector.
+            unsafe {
+                let mut acc = [_mm512_setzero_ps(); 8];
+                for (k, input) in x.iter().enumerate() {
+                    let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
+                    let scale = _mm512_mul_ps(s, _mm512_set1_ps(input.scale));
+                    for (i, a) in acc.iter_mut().enumerate() {
+                        let bytes = _mm512_set1_epi32(
+                            input.values.as_ptr().cast::<i32>().add(i).read_unaligned(),
+                        );
+                        let bias = _mm512_set1_epi32(input.correction[i]);
+                        let w = _mm512_loadu_si512(self.values[k][i].as_ptr().cast());
+                        let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, bytes));
+                        *a = _mm512_fmadd_ps(dot, scale, *a);
+                    }
+                }
+                let four: [_; 4] = core::array::from_fn(|i| _mm512_add_ps(acc[i], acc[i + 4]));
+                let even = _mm512_add_ps(four[0], four[2]);
+                let odd = _mm512_add_ps(four[1], four[3]);
+                _mm512_storeu_ps(out.as_mut_ptr(), _mm512_add_ps(even, odd));
+            }
+        }
+    }
+
+    fn lane_trial<const B: usize>(count: usize, rounds: usize) {
+        assert_eq!(
+            core::mem::size_of::<Lanes<B>>(),
+            core::mem::size_of::<Panel16<B>>()
+        );
+        let weights: Vec<_> = (0..count)
+            .map(|p| {
+                Panel16::<B>::pack(
+                    &(0..16 * B)
+                        .map(|k| block(p * 16 * B + k))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let lanes: Vec<_> = weights.iter().map(Lanes::transpose).collect();
+        let x = core::array::from_fn(|i| Single::pack(&block(i + 701)));
+        let mut times: [Vec<_>; 2] = Default::default();
+        let mut reference = std::vec![[0.;16];count];
+        let mut out = reference.clone();
+        for t in 0..rounds {
+            for mode in [0, 1, 1, 0] {
+                let start = Instant::now();
+                if mode == 0 {
+                    for (w, y) in black_box(&weights).iter().zip(&mut reference) {
+                        w.score(&x, y);
+                    }
+                    black_box(&reference);
+                } else {
+                    for (w, y) in black_box(&lanes).iter().zip(&mut out) {
+                        w.score(&x, y);
+                    }
+                    black_box(&out);
+                }
+                if t > 0 {
+                    times[mode].push(start.elapsed().as_nanos());
+                }
+                if mode == 1 {
+                    for (a, b) in reference.iter().zip(&out) {
+                        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                    }
+                }
+            }
+        }
+        if rounds > 1 {
+            let ns = times.map(|mut v| {
+                v.sort_unstable();
+                (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+            });
+            std::println!(
+                "q8_lanes width={} rows={} panel_lanes_ns={ns:?}",
+                32 * B,
+                16 * count
+            );
+        }
+    }
+
+    #[test]
+    fn lane_bits() {
+        lane_trial::<1>(9, 1);
+        lane_trial::<64>(12, 1);
+        lane_trial::<128>(7, 1);
+    }
+    #[test]
+    #[ignore = "one CPU thread, single activation, prepacked weights"]
+    fn profile_lane_layout() {
+        lane_trial::<64>(8, 101);
+        lane_trial::<64>(768, 21);
+        lane_trial::<128>(128, 41);
+        lane_trial::<64>(15500, 6);
+    }
+
     fn compare<const B: usize>(count: usize, rounds: usize) {
         let weights: Vec<_> = (0..count)
             .map(|p| {

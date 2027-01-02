@@ -2,6 +2,10 @@ name: Rust six-column Q8 VNNI
 on:
   workflow_dispatch:
     inputs:
+      lane_layout:
+        type: boolean
+        default: false
+        description: Compare single-token Q8 row pairs and transposed dwords
       q8_widths:
         type: boolean
         default: false
@@ -63,6 +67,13 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.lane_layout }}" == true ]]; then
+            grep -qw avx512_vnni /proc/cpuinfo || exit 1
+            rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
+            /tmp/check panel_reduce::lane_bits panel_reduce::profile_lane_layout --include-ignored --nocapture --test-threads=1 | tee lane.log
+            grep -q '2 passed' lane.log
+            exit 0
+          fi
           if [[ "${{ inputs.q8_widths }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native"
             rustc --print cfg -C target-cpu=native | grep -E 'avx512vnni|avx512vl|f16c|fma'
