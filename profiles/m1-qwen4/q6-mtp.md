@@ -7491,3 +7491,21 @@ K=8がgate/up。128組は約105 MiBを巡回。既存最短と試作最短は
 EPYCの128組では blocks4 がdown 25.631、gate/up 24.606 µs。
 先読み付きの既存GFNIがdown（gfni4）、gate/up（gfni_seed_shuffle_pf4）
 それぞれで最短だった。c8a.8xlargeでの再現性と生成全体への効果は未検証。
+
+### EPYCでのgate/upとdownの先読み同時適用
+
+[公開CI](https://github.com/bokuweb/qrox/actions/runs/53262138387)
+の q6-stream.yml で gfni_gate=true と gfni_down=true を同時に指定。
+EPYC 9V45、4スレッド、Q5/Q6混在の合成モデル、入力41、出力112、
+batch=1、MTP下書き2。QROX_Q6_BLOCKS4=1 を共通とし、比較側だけ
+QROX_Q6_GFNI_GATE=1、QROX_Q6_GFNI_SEED=1、QROX_Q6_GFNI_DOWN=1。
+暖機後にABBAとBAABを各1回。各条件4回の中央値。各ルートで暖機と
+全ラウンドの出力IDが一致。呼び出しは有効時の1ラウンドあたり。
+
+|Expert選択|既存 tok/s|先読み tok/s|既存 decode ms|先読み decode ms|gate/up 呼出|down 呼出|
+|---|---:|---:|---:|---:|---:|---:|
+|分散|17.708|17.783|6268.58|6242.83|100088|178315|
+|集中|16.011|16.210|6932.77|6847.84|59384|101120|
+
+差はそれぞれ+0.43%、+1.24%。試行間の変動があるため既定値は維持。
+比較対象はqrox内の既存経路。実モデル、c8a、標準llama.cpp比は未測定。
