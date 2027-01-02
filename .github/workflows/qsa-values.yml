@@ -34,7 +34,7 @@ jobs:
       - if: inputs.four_keys && steps.cpu.outputs.supported == 'true'
         run: |
           export RUSTFLAGS="-C target-cpu=native"
-          cargo test --locked --release --bin qrox -- four_keys frozen_rows_match_private_cache --include-ignored --nocapture --test-threads=1
+          cargo test --locked --release --bin qrox -- four_keys index_four frozen_rows_match_private_cache --include-ignored --nocapture --test-threads=1
       - if: inputs.batch_heads && ((!inputs.epyc_panel && !inputs.four_keys) || steps.cpu.outputs.supported == 'true')
         run: |
           export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_QSA=1 QROX_PROFILE_QSA_BATCH=4

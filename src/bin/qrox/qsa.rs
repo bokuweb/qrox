@@ -77,6 +77,7 @@ pub struct Cache {
     pub(super) dense: bool,
     pub(super) share_keys: bool,
     pub(super) four_keys: bool,
+    pub(super) index_four: bool,
     pub(super) share_values: bool,
     #[cfg(feature = "runtime")]
     pub(super) serial: bool,
@@ -164,13 +165,14 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
 // result retains dot's eight lanes and reduction order, including sparse KV.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
 #[inline(always)]
-fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
+fn dot_four<const D: usize>(q: &[f32; D], keys: [&[f32; D]; 4]) -> [f32; 4] {
+    assert_eq!(D % 8, 0);
     use std::arch::x86_64::*;
-    // AVX is enabled for this build. All inputs have 32 full unaligned
+    // AVX is enabled for this build. All inputs have D/8 full unaligned
     // vectors. Keep multiply and add separate to preserve dot's rounding.
     unsafe {
         let mut sums = [_mm256_setzero_ps(); 4];
-        for i in (0..256).step_by(8) {
+        for i in (0..D).step_by(8) {
             let x = _mm256_loadu_ps(q.as_ptr().add(i));
             for k in 0..4 {
                 let y = _mm256_loadu_ps(keys[k].as_ptr().add(i));
@@ -180,23 +182,29 @@ fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
         sums.map(|v| {
             let mut lanes = [0f32; 8];
             _mm256_storeu_ps(lanes.as_mut_ptr(), v);
-            lanes.iter().sum::<f32>() / 16.
+            lanes.iter().sum::<f32>()
         })
     }
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
 #[inline]
-fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
+fn dot_four<const D: usize>(q: &[f32; D], keys: [&[f32; D]; 4]) -> [f32; 4] {
+    assert_eq!(D % 8, 0);
     let mut sums = [[0f32; 8]; 4];
-    for i in (0..256).step_by(8) {
+    for i in (0..D).step_by(8) {
         for k in 0..4 {
             for j in 0..8 {
                 sums[k][j] += q[i + j] * keys[k][i + j];
             }
         }
     }
-    sums.map(|row| row.iter().sum::<f32>() / 16.)
+    sums.map(|row| row.iter().sum::<f32>())
+}
+
+#[inline]
+fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
+    dot_four(q, keys).map(|v| v / 16.)
 }
 
 // Accumulate in the same eight lanes as dot, loading each key chunk once.
@@ -243,8 +251,29 @@ fn value_group<const H: usize, const D: usize>(
     }
 }
 
-fn project<const D: usize>(parallel: bool, w: &[f32], x: &[f32; 2048]) -> [f32; D] {
+fn project<const D: usize>(parallel: bool, four: bool, w: &[f32], x: &[f32; 2048]) -> [f32; D] {
     assert_eq!(w.len(), D * 2048);
+    if four {
+        let mut output = [0.; D];
+        assert_eq!(D % 4, 0);
+        let rows = w.as_chunks::<2048>().0.as_chunks::<4>().0;
+        let compute = |(y, weights): (&mut [f32; 4], &[[f32; 2048]; 4])| {
+            *y = dot_four(x, weights.each_ref());
+        };
+        let groups = output.as_chunks_mut::<4>().0;
+        #[cfg(feature = "runtime")]
+        if parallel {
+            use rayon::prelude::*;
+            groups
+                .par_iter_mut()
+                .zip(rows)
+                .with_min_len(8)
+                .for_each(compute);
+            return output;
+        }
+        groups.iter_mut().zip(rows).for_each(compute);
+        return output;
+    }
     #[cfg(feature = "runtime")]
     if parallel {
         use rayon::prelude::*;
@@ -441,7 +470,7 @@ impl Layer {
         if cache.dense {
             assert!((pos + 1) / 4 <= POOLS);
         } else {
-            let key = project(parallel, &self.ik, x);
+            let key = project(parallel, cache.index_four, &self.ik, x);
             #[cfg(feature = "runtime")]
             if let Some(keys) = &mut cache.draft_keys {
                 keys.push(key);
@@ -616,7 +645,7 @@ impl Layer {
         };
         let mut iq = [0.; 512];
         if pools.len() > POOLS {
-            iq = project(parallel, &self.iq, x);
+            iq = project(parallel, cache.index_four, &self.iq, x);
             for h in iq.chunks_exact_mut(128) {
                 norm_rope(h, &self.iqnorm, &r)
             }
@@ -996,7 +1025,10 @@ pub fn long(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<(
 fn compare(model: &Layer, layer: u32, parallel: bool) -> io::Result<()> {
     let keys = std::env::var("QROX_QSA_KEYS").as_deref() == Ok("1");
     let values = std::env::var("QROX_QSA_VALUES").as_deref() == Ok("1");
-    let (before, after) = if values {
+    let index_four = std::env::var("QROX_QSA_INDEX_FOUR").as_deref() == Ok("1");
+    let (before, after) = if index_four {
+        ("index_one", "index_four")
+    } else if values {
         ("ordinary", "grouped")
     } else if keys {
         ("separate", "shared")
@@ -1007,14 +1039,15 @@ fn compare(model: &Layer, layer: u32, parallel: bool) -> io::Result<()> {
     };
     let mut caches = [
         Cache {
-            untiled: !parallel && !keys && !values,
+            untiled: !parallel && !keys && !values && !index_four,
             #[cfg(feature = "runtime")]
-            serial: !keys && !values,
+            serial: !keys && !values && !index_four,
             ..Default::default()
         },
         Cache {
-            share_keys: keys,
-            share_values: values,
+            index_four,
+            share_keys: keys && !index_four,
+            share_values: values && !index_four,
             ..Default::default()
         },
     ];
@@ -2572,5 +2605,53 @@ fn profile_four_keys() {
             (v[3] + v[4]) / 2.
         });
         eprintln!("four_keys n={n} base_us={base:.2} four_us={four:.2}");
+    }
+}
+
+#[test]
+fn index_four_matches_independent_rows() {
+    let w: Vec<_> = (0..128).flat_map(super::gdn::sample).collect();
+    let x = super::gdn::sample(143);
+    let expected = project::<128>(false, false, &w, &x).map(f32::to_bits);
+    for parallel in [false, true] {
+        assert_eq!(
+            project::<128>(parallel, true, &w, &x).map(f32::to_bits),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "synthetic QSA index projections"]
+fn profile_index_four() {
+    use std::{hint::black_box, time::Instant};
+
+    fn measure<const D: usize>(parallel: bool) {
+        let w: Vec<_> = (0..D).flat_map(super::gdn::sample).collect();
+        let x = super::gdn::sample(571);
+        let run = |four| project::<D>(parallel, four, black_box(&w), black_box(&x));
+        assert_eq!(run(false).map(f32::to_bits), run(true).map(f32::to_bits));
+        let mut times = [vec![], vec![]];
+        for round in 0..17 {
+            for mode in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                for _ in 0..32 {
+                    black_box(run(mode == 1));
+                }
+                if round > 0 {
+                    times[mode].push(start.elapsed().as_secs_f64() * 1e6 / 32.);
+                }
+            }
+        }
+        let [base, four] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[7] + v[8]) / 2.
+        });
+        eprintln!("index_four rows={D} parallel={parallel} base_us={base:.2} four_us={four:.2}");
+    }
+
+    for parallel in [false, true] {
+        measure::<128>(parallel);
+        measure::<512>(parallel);
     }
 }
