@@ -365,6 +365,14 @@ struct Model {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
+    head_lanes: Option<Vec<qrox::q8::Lanes<64>>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
     head16: Option<(Vec<qrox::q8::Head16>, bool)>,
 }
 const Q6_OPTIONS: [&str; 7] = [
@@ -927,6 +935,13 @@ pub fn run(
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
     let head_panels = flags("QROX_HEAD_PANEL6", "0")?;
+    let [head_lanes] = flags("QROX_HEAD_LANES", "0")?
+        .try_into()
+        .map_err(|_| invalid())?;
+    if head_lanes && (stripes.contains(&false) || head_panels.contains(&true) || tiled_heads.contains(&false)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "QROX_HEAD_LANES requires QROX_HEAD16=1, tiled head and no multi-column panels"));
+    }
     let coarse_heads = std::env::var("QROX_HEAD_COARSE")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -1664,6 +1679,14 @@ pub fn run(
         out,
         coarse: None,
         mtp_coarse: None,
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        head_lanes: None,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -2942,7 +2965,24 @@ pub fn run(
                 println!("shared_panel_pack_ms={:.2} shared_panel_bytes={bytes} shared_panel_released_bytes={released}",start.elapsed().as_secs_f64()*1e3);
             }
 
-            if stripe && model.head16.is_none() {
+            if head_lanes {
+                if model.head_lanes.is_none() {
+                    use rayon::prelude::*;
+                    if model.out.width != 2048 || model.out.blocks.len() != 248320 * 64 {
+                        return Err(invalid());
+                    }
+                    let start = Instant::now();
+                    let panels = pool.install(|| {
+                        model.out.blocks.par_chunks_exact(16 * 64)
+                            .map(|rows| qrox::q8::Lanes::transpose(&qrox::q8::Head16::pack(rows)))
+                            .collect::<Vec<_>>()
+                    });
+                    println!("head_lanes_pack_ms={:.2} head_lanes_bytes={}",
+                        start.elapsed().as_secs_f64() * 1e3,
+                        std::mem::size_of_val(panels.as_slice()));
+                    model.head_lanes = Some(panels);
+                }
+            } else if stripe && model.head16.is_none() {
                 if model.out.width != 2048 || model.out.blocks.len() != 248320 * 64 {
                     return Err(invalid());
                 }
@@ -8386,6 +8426,16 @@ impl Model {
     fn tiled_greedy<const N: usize>(&self, packed: &[qrox::q8::Block]) -> io::Result<[u64; N]> {
         if let Some(head) = &self.coarse {
             return head.greedy(&self.out.blocks, packed);
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let (1, Some(panels)) = (N, &self.head_lanes) {
+            return Ok([crate::parallel::vnni::head_lanes(panels, packed)?; N]);
         }
         #[cfg(all(
             target_arch = "x86_64",

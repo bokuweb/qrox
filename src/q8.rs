@@ -2980,6 +2980,73 @@ pub struct Panel16<const B: usize> {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
+// One dword of each of 16 rows per vector. Each accumulator keeps one
+// of the original eight dot-product lanes, with no scale permutation.
+#[repr(C, align(64))]
+pub struct Lanes<const B: usize> {
+    values: [[[u8; 64]; 8]; B],
+    scales: [[[u8; 2]; 16]; B],
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+impl<const B: usize> Lanes<B> {
+    pub fn transpose(p: &Panel16<B>) -> Self {
+        let mut out = Self {
+            values: [[[0; 64]; 8]; B],
+            scales: p.scales,
+        };
+        for (row, dst) in p.pairs.iter().zip(&mut out.values) {
+            for (r, src) in row
+                .iter()
+                .flat_map(|pair| pair.chunks_exact(32))
+                .enumerate()
+            {
+                for (v, d) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                    v[r * 4..r * 4 + 4].copy_from_slice(d);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn score(&self, x: &[Single; B], out: &mut [f32; 16]) {
+        use core::arch::x86_64::*;
+        // Each load spans exactly one scale row, input dword or weight vector.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 8];
+            for (k, input) in x.iter().enumerate() {
+                let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
+                let scale = _mm512_mul_ps(s, _mm512_set1_ps(input.scale));
+                for (i, a) in acc.iter_mut().enumerate() {
+                    let bytes = _mm512_set1_epi32(
+                        input.values.as_ptr().cast::<i32>().add(i).read_unaligned(),
+                    );
+                    let bias = _mm512_set1_epi32(input.correction[i]);
+                    let w = _mm512_loadu_si512(self.values[k][i].as_ptr().cast());
+                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, bytes));
+                    *a = _mm512_fmadd_ps(dot, scale, *a);
+                }
+            }
+            let four: [_; 4] = core::array::from_fn(|i| _mm512_add_ps(acc[i], acc[i + 4]));
+            let even = _mm512_add_ps(four[0], four[2]);
+            let odd = _mm512_add_ps(four[1], four[3]);
+            _mm512_storeu_ps(out.as_mut_ptr(), _mm512_add_ps(even, odd));
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
 pub type Head16 = Panel16<64>;
 #[cfg(all(
     target_arch = "x86_64",
@@ -3683,59 +3750,6 @@ mod panel_reduce {
         }
     }
 
-    // One dword of each of 16 rows per vector. Each accumulator keeps one
-    // of the original eight dot-product lanes, with no scale permutation.
-    #[repr(C, align(64))]
-    struct Lanes<const B: usize> {
-        values: [[[u8; 64]; 8]; B],
-        scales: [[[u8; 2]; 16]; B],
-    }
-    impl<const B: usize> Lanes<B> {
-        fn transpose(p: &Panel16<B>) -> Self {
-            let mut out = Self {
-                values: [[[0; 64]; 8]; B],
-                scales: p.scales,
-            };
-            for (row, dst) in p.pairs.iter().zip(&mut out.values) {
-                for (r, src) in row
-                    .iter()
-                    .flat_map(|pair| pair.chunks_exact(32))
-                    .enumerate()
-                {
-                    for (v, d) in dst.iter_mut().zip(src.chunks_exact(4)) {
-                        v[r * 4..r * 4 + 4].copy_from_slice(d);
-                    }
-                }
-            }
-            out
-        }
-
-        fn score(&self, x: &[Single; B], out: &mut [f32; 16]) {
-            use core::arch::x86_64::*;
-            // Each load spans exactly one scale row, input dword or weight vector.
-            unsafe {
-                let mut acc = [_mm512_setzero_ps(); 8];
-                for (k, input) in x.iter().enumerate() {
-                    let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
-                    let scale = _mm512_mul_ps(s, _mm512_set1_ps(input.scale));
-                    for (i, a) in acc.iter_mut().enumerate() {
-                        let bytes = _mm512_set1_epi32(
-                            input.values.as_ptr().cast::<i32>().add(i).read_unaligned(),
-                        );
-                        let bias = _mm512_set1_epi32(input.correction[i]);
-                        let w = _mm512_loadu_si512(self.values[k][i].as_ptr().cast());
-                        let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, bytes));
-                        *a = _mm512_fmadd_ps(dot, scale, *a);
-                    }
-                }
-                let four: [_; 4] = core::array::from_fn(|i| _mm512_add_ps(acc[i], acc[i + 4]));
-                let even = _mm512_add_ps(four[0], four[2]);
-                let odd = _mm512_add_ps(four[1], four[3]);
-                _mm512_storeu_ps(out.as_mut_ptr(), _mm512_add_ps(even, odd));
-            }
-        }
-    }
-
     fn lane_trial<const B: usize>(count: usize, rounds: usize) {
         assert_eq!(
             core::mem::size_of::<Lanes<B>>(),
@@ -3804,7 +3818,7 @@ mod panel_reduce {
         lane_trial::<64>(8, 101);
         lane_trial::<64>(768, 21);
         lane_trial::<128>(128, 41);
-        lane_trial::<64>(15500, 6);
+        lane_trial::<64>(15520, 6);
     }
 
     fn compare<const B: usize>(count: usize, rounds: usize) {

@@ -72,6 +72,9 @@ jobs:
             rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
             /tmp/check panel_reduce::lane_bits panel_reduce::profile_lane_layout --include-ignored --nocapture --test-threads=1 | tee lane.log
             grep -q '2 passed' lane.log
+            export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_HEAD_LANES=1
+            cargo test --release --locked --bin qrox -- calibrate_and_split profile_head16 --include-ignored --nocapture --test-threads=1 | tee head.log
+            grep -q 'raw_panel_lanes_us=' head.log
             exit 0
           fi
           if [[ "${{ inputs.q8_widths }}" == true ]]; then
