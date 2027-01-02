@@ -1604,6 +1604,7 @@ pub fn run(
     if prefix_unroll && (prefix_scales || !NATIVE_VNNI) || fixed_scales && !prefix_scales {
         return Err(invalid());
     }
+    let pack_long = flags("QROX_PACK_LONG", "0")?;
     let pack_prefix = flags("QROX_PACK_PREFIX", "0")?;
     let mix_pair_scales = flags("QROX_MIX_PAIR_SCALES", "0")?;
     let gdn_prefix = flags(
@@ -1882,6 +1883,14 @@ pub fn run(
         println!("gdn_input_pair={input_pair}");
         let pair_rows = pair_rows[round % pair_rows.len()];
         let packed_prefix = pack_prefix[round % pack_prefix.len()];
+        let packed_long = pack_long[round % pack_long.len()];
+        if packed_long
+            && (!(NATIVE_VNNI || cfg!(all(target_arch = "aarch64", target_feature = "dotprod")))
+                || tail[2..] != [0, 0]
+                || short_panels[round % short_panels.len()])
+        {
+            return Err(invalid());
+        }
         let mix_scales = mix_pair_scales[round % mix_pair_scales.len()];
         if packed_prefix
             && (!(NATIVE_VNNI || cfg!(all(target_arch = "aarch64", target_feature = "dotprod")))
@@ -1897,7 +1906,7 @@ pub fn run(
         if fixed_scales && packed_prefix {
             println!("prefix_fixed_scales=true");
         }
-        let prefix = packed_prefix || pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
+        let prefix = packed_prefix || packed_long || pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
         if pair_rows != 0 && tail[0] != 0 {
             return Err(invalid());
         }
@@ -2275,6 +2284,8 @@ pub fn run(
             crate::parallel::PREFIX_FIXED_SCALES.set(fixed_scales);
             crate::parallel::PREFIX_SCALES.set(prefix_scales);
             crate::parallel::PACK_PREFIX.set(packed_prefix);
+            crate::parallel::PACK_LONG.set(packed_long);
+            crate::parallel::PACK_LONG_CALLS.set([0; 2]);
             crate::parallel::MIX_PAIR_SCALES.set(mix_scales);
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
@@ -2961,6 +2972,14 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if packed_long {
+            let mut counts = [0usize; 2];
+            for local in pool.broadcast(|_| crate::parallel::PACK_LONG_CALLS.take()) {
+                counts[0] += local[0];
+                counts[1] += local[1];
+            }
+            println!("pack_long_4={} pack_long_5={}", counts[0], counts[1]);
+        }
         if pair_profile {
             // Nested Rayon work may run on any worker. Read counters after
             // decode so collection is outside the timed region.

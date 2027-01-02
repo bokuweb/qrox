@@ -6505,3 +6505,46 @@ bakery、ja、variableの各63位置では該当なし。実際に生成で訪�
 
 対照のvariableも同じ10回で基準64 IDと一致。A/Bとも呼び出し11回、
 重み推計30.799 GB。major faultが多く、この入力の速度差は判断に使わなかった。
+
+### 4・5位置のGDN射影でQ8入力のスケール変換を共有
+
+`QROX_PACK_LONG=1` はGDNの4・5位置用に入力の値とf32スケールを
+ブロック順にまとめ、全ワーカーに渡す。重みは元のQ8_0のまま、出力は
+2行ずつ計算する。既定はオフ。2・3位置の `QROX_PACK_PREFIX` と独立。
+GDNのprefix処理を有効にするので、比較時は両経路で `gdn_prefix=true` を確認する。
+Zen 5向けに生成した5位置の内側ループでは、重み1ブロックあたり
+`vcvtph2ps` が6回から1回になる。入力を詰める費用は別途発生する。
+AVX-512 VNNI/VL向けにクロスチェック済み。AMDの実行時間は未測定。
+
+M1 Pro、4スレッドのGDN第1層。実モデルの重みと合成入力を使用。
+A/Bを交互に実行し、5回のウォームアップ後21回の中央値を取り、
+別プロセスで5回繰り返した中央値を示す。状態確定を含む。
+通常は確定位置数を1から全位置まで循環、初回棄却は常に1位置のみ確定。
+各回とも変更対象の射影は2回。有効列の出力・再帰状態・履歴が
+ビット単位で一致した。負荷の変動が大きく、一部では悪化した。
+
+| direct | 位置 | 通常 A→B µs | Bが速い回数 | 初回棄却 A→B µs | Bが速い回数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| false | 4 | 4471→3172 | 5/5 | 5097→4599 | 4/5 |
+| false | 5 | 5409→6039 | 3/5 | 5644→4874 | 5/5 |
+| true | 4 | 6122→3731 | 4/5 | 4449→3611 | 4/5 |
+| true | 5 | 5495→4912 | 4/5 | 6423→4734 | 4/5 |
+
+```sh
+# 初回棄却は QROX_SCAN_REJECT=1 を追加
+for i in 1 2 3 4 5; do
+  RAYON_NUM_THREADS=4 QROX_FIRST_SHARD="$model" QROX_COMPARE_PACK_LONG=1 QROX_SCAN_COMMIT=1 \
+    cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
+done
+```
+
+実モデル単独生成では、最初のB/A両方で標準greedyの64 IDが一致。
+Bで5位置の射影720回、4位置は0回。decodeのmajor faultが
+696503 / 673113回に達したため2回完了後に中止。速度比較から除外した。
+これは数字の反復を含む入力で、自由生成における採択率の評価には使えない。
+
+```sh
+p=profiles/m1-qwen4/variable
+QROX_THREADS=6 QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 QROX_Q8_TASKS=8 \
+  QROX_DRAFT_HEAD_COLUMNS=1 bash benches/mtp_pack_long.sh "$model" "$p.ids" "$p-q6-greedy.ids"
+```

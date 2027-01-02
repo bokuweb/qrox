@@ -1756,7 +1756,7 @@ pub mod packed {
         p: &[Tile<N>],
         out: &mut [[f32; 6]],
     ) -> bool {
-        if !matches!(N, 2 | 3)
+        if !(2..=5).contains(&N)
             || p.is_empty()
             || p.len().checked_mul(out.len()) != Some(w.len())
         {
@@ -2557,11 +2557,13 @@ mod tests {
             let mut a = std::vec![[17.; 6]; rows];
             let mut b = a.clone();
             assert!(matvec_prefix::<N, 6>(&w, &x, &mut a));
-            let mut cached = b.clone();
-            assert!(!scaled_prefix::<N>(&w[1..], &x, &mut cached));
-            assert!(scaled_prefix::<N>(&w, &x, &mut cached));
-            for (expected, actual) in a.iter().zip(cached) {
-                assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            if N <= 3 {
+                let mut cached = b.clone();
+                assert!(!scaled_prefix::<N>(&w[1..], &x, &mut cached));
+                assert!(scaled_prefix::<N>(&w, &x, &mut cached));
+                for (expected, actual) in a.iter().zip(cached) {
+                    assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+                }
             }
             assert!(!packed::apply_prefix::<N>(&w[1..], &packed, &mut b));
             assert!(packed::apply_prefix::<N>(&w, &packed, &mut b));
@@ -2597,6 +2599,8 @@ mod tests {
         for n in [1, 2, 5, 64, 128, 129, 130] {
             for rows in [1, 2, 7, 8] {
                 check::<2>(n, rows);
+                check::<4>(n, rows);
+                check::<5>(n, rows);
             }
             check::<3>(n, 8);
         }

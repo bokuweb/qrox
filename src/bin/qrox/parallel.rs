@@ -185,6 +185,8 @@ thread_local! {
     pub static PREFIX_FIXED_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFIX_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_PAIR_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static PACK_LONG_CALLS: std::cell::Cell<[usize; 2]> = const {std::cell::Cell::new([0; 2])};
+    pub static PACK_LONG: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
@@ -1342,7 +1344,26 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             target_feature = "fma"
         )
     ))]
-    if PACK_PREFIX.get() && w.len() >= 32768 && matches!(live, 2 | 3) {
+    if w.len() >= 32768 && match live {
+        2 | 3 => PACK_PREFIX.get(),
+        4 | 5 => PACK_LONG.get(),
+        _ => false,
+    } {
+        fn packed_prefix<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) {
+            if N >= 4 {
+                let mut counts = PACK_LONG_CALLS.get();
+                counts[N - 4] += 1;
+                PACK_LONG_CALLS.set(counts);
+            }
+            let packed: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
+            assert!(split(w, &packed, out, packed.len(), q8::packed::apply_prefix::<N>));
+        }
+        // The pair and triple kernels below assume a narrower input stride.
+        match live {
+            4 => return packed_prefix::<4>(w, inputs, out),
+            5 => return packed_prefix::<5>(w, inputs, out),
+            _ => {}
+        }
         #[cfg(target_arch = "x86_64")]
         if PREFIX_UNROLL.get() {
             if live == 2 {
@@ -1374,20 +1395,10 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             assert!(split(w, &packed, out, width, q8::packed::dual_prefix_rows::<1, true>));
             return;
         }
-        fn run<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) {
-            let packed: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
-            assert!(split(
-                w,
-                &packed,
-                out,
-                packed.len(),
-                q8::packed::apply_prefix::<N>
-            ));
-        }
         return if live == 2 {
-            run::<2>(w, inputs, out)
+            packed_prefix::<2>(w, inputs, out)
         } else {
-            run::<3>(w, inputs, out)
+            packed_prefix::<3>(w, inputs, out)
         };
     }
     let kernel = match live {

@@ -4740,7 +4740,9 @@ fn profile_live_gdn() {
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
     let join_ba = std::env::var_os("QROX_COMPARE_JOIN_BA").is_some();
-    let prefix = join_ba || std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
+    let long = std::env::var_os("QROX_COMPARE_PACK_LONG").is_some();
+    assert!(!long || !join_ba);
+    let prefix = long || join_ba || std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
     let include_commit = std::env::var_os("QROX_SCAN_COMMIT").is_some();
     let reject = std::env::var_os("QROX_SCAN_REJECT").is_some();
@@ -4751,7 +4753,7 @@ fn profile_prefixes(model: &Layer) {
     assert!(!prefix || (!scan && compare_rows.is_none()));
     for direct in [false, true] {
         let max_live = if join_ba { 2 } else { 5 };
-        for live in 2..=max_live {
+        for live in (if long { 4 } else { 2 })..=max_live {
             let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
             let mut saved = [Vec::new(), Vec::new()];
             let mut times: [Vec<u128>; 2] = Default::default();
@@ -4767,9 +4769,11 @@ fn profile_prefixes(model: &Layer) {
                     let full_width = m == 0 && compare_rows.is_none() && !prefix;
                     JOIN_BA.set(join_ba && m == 1);
                     BA_JOINS.set(0);
-                    crate::parallel::GDN_PREFIX.set(prefix && (join_ba || m == 1));
+                    crate::parallel::PACK_LONG_CALLS.set([0; 2]);
+                    crate::parallel::PACK_LONG.set(long && m == 1);
+                    crate::parallel::GDN_PREFIX.set(prefix && (long || join_ba || m == 1));
                     if prefix {
-                        assert_eq!(model.direct_prefix(live), join_ba || m == 1);
+                        assert_eq!(model.direct_prefix(live), long || join_ba || m == 1);
                     }
                     crate::parallel::TAIL_ROWS
                         .set([if m == 0 { 0 } else { compare_rows.unwrap_or(0) }; 4]);
@@ -4780,6 +4784,10 @@ fn profile_prefixes(model: &Layer) {
                         model.mapped6(c, &x, None, if full_width { 6 } else { live })
                     };
                     let elapsed = now.elapsed();
+                    if long {
+                        let counts = crate::parallel::PACK_LONG_CALLS.get();
+                        assert_eq!(counts[live - 4], 2 * m);
+                    }
                     if join_ba {
                         assert_eq!(BA_JOINS.get(), m);
                     }
