@@ -276,6 +276,7 @@ struct Execution {
     mtp_bias: bool,
     mtp_joint_ffn: bool,
     mtp_draft_run: bool,
+    mtp_run_cap: bool,
     adaptive_mtp: bool,
     mtp_chain_gate: bool,
     mtp_chain_fast: bool,
@@ -1431,6 +1432,7 @@ pub fn run(
     let mtp_joint_ffn = flags("QROX_MTP_JOINT_FFN", "0")?;
     let mtp_bias = flags("QROX_MTP_BIAS", "0")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
+    let run_cap = flags("QROX_MTP_RUN_CAP", "0")?;
     let mtp_draft_run = flags("QROX_MTP_DRAFT_RUN", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
     let defer_plan = flags("QROX_MTP_DEFER_PLAN", "0")?;
@@ -2431,6 +2433,13 @@ pub fn run(
             if !mtp_chain_gate { return Err(invalid()); }
             println!("mtp_chain_fast=true");
         }
+        let mtp_run_cap = run_cap[round % run_cap.len()];
+        if mtp_run_cap {
+            if mtp < 3 || mtp_chain_gate || backoff || adaptive_mtp[round % adaptive_mtp.len()] || mtp_expert_guard {
+                return Err(invalid());
+            }
+            println!("mtp_run_cap=true");
+        }
         if mtp_chain_gate {
             if mtp < 2 || backoff || adaptive_mtp[round % adaptive_mtp.len()] || mtp_expert_guard {
                 return Err(invalid());
@@ -2572,6 +2581,7 @@ pub fn run(
             mtp_joint_ffn: mtp_joint_ffn[round % mtp_joint_ffn.len()],
             mtp_bias: mtp_bias[round % mtp_bias.len()],
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
+            mtp_run_cap,
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_chain_gate,
             mtp_chain_fast,
@@ -9279,7 +9289,9 @@ impl Model {
                                     first_window.choose(base, &mtp_by_depth[0], execution.mtp_weak_window)
                                 };
                                 let cap = mtp_limit.min(remaining - 1);
-                                let (depth, policy) = if execution.mtp_chain_probe {
+                                let (depth, policy) = if execution.mtp_run_cap {
+                                    (draft_run.cap(pos, cap), policy)
+                                } else if execution.mtp_chain_probe {
                                     chain_gate.probe(pos, cap, policy)
                                 } else if execution.mtp_chain_gate {
                                     chain_gate.plan(pos, cap, policy)
@@ -10292,7 +10304,7 @@ impl Model {
                             let score = first_score.filter(|_| execution.mtp_chain_fast || execution.mtp_probe_guard).map(|(_, p)| p);
                             chain_gate.observe(pos - width, mtp_depth, matched, score);
                         }
-                        if execution.mtp_draft_run {
+                        if execution.mtp_draft_run || execution.mtp_run_cap {
                             // pos already points past the padded verification batch.
                             draft_run.verified(pos - width, mtp_depth, matched);
                         }

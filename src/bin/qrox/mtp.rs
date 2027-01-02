@@ -256,6 +256,15 @@ pub(super) struct DraftRun {
 }
 
 impl DraftRun {
+    // Reserve wider passes for four contiguous hits. Bypasses break the run.
+    pub fn cap(&self, pos: usize, limit: usize) -> usize {
+        if self.next == pos && self.hits >= 4 {
+            limit
+        } else {
+            limit.min(2)
+        }
+    }
+
     pub fn verified(&mut self, pos: usize, depth: usize, matched: usize) {
         self.hits = if matched != depth {
             0
@@ -273,6 +282,21 @@ impl DraftRun {
         }
         base
     }
+}
+
+#[test]
+fn draft_run_cap_respects_tail_gaps_and_rejected_chains() {
+    let mut run = DraftRun::default();
+    assert_eq!(run.cap(0, 5), 2);
+    run.verified(0, 2, 2);
+    assert_eq!(run.cap(3, 5), 2);
+    run.verified(3, 2, 2);
+    assert_eq!(run.cap(6, 5), 5);
+    assert_eq!(run.cap(6, 1), 1);
+    assert_eq!(run.cap(7, 5), 2);
+    run.verified(6, 5, 4);
+    assert_eq!(run.cap(11, 5), 2);
+    assert_eq!(run.cap(11, 0), 0);
 }
 
 #[test]
