@@ -1,4 +1,6 @@
 //! CPU greedy decoder. Weights are retained while caches are private to each sequence.
+mod budget;
+use budget::{mtp_rest, next_mtp_depth, LearnedPause};
 mod dflash;
 mod fields;
 mod mtp;
@@ -6089,85 +6091,6 @@ fn mtp_backoff_retries_only_after_full_passes() {
     assert_eq!(b.observe(5, 5, 5), 5);
 }
 
-// Probe one token after a miss. Grow only when the target verifies
-// every proposed token, and shorten partial hits to their useful prefix.
-fn next_mtp_depth(depth: usize, limit: usize, committed: usize) -> usize {
-    if committed > depth {
-        (depth + 1).min(limit)
-    } else {
-        committed.saturating_sub(1).max(1)
-    }
-}
-
-#[test]
-fn adaptive_mtp_depth_tracks_verified_prefix() {
-    assert_eq!(next_mtp_depth(1, 3, 2), 2);
-    assert_eq!(next_mtp_depth(2, 3, 3), 3);
-    assert_eq!(next_mtp_depth(3, 3, 4), 3);
-    assert_eq!(next_mtp_depth(3, 3, 2), 1);
-    assert_eq!(next_mtp_depth(3, 3, 1), 1);
-    assert_eq!(next_mtp_depth(1, 1, 2), 1);
-}
-
-// Measured in committed positions. A skipped proposal has no target
-// result, so retry it sooner than an observed zero-match verification.
-#[derive(Default)]
-struct LearnedPause(usize);
-
-impl LearnedPause {
-    fn observe(&mut self, committed: Option<usize>) -> usize {
-        let floor = match committed {
-            Some(3..) => 0,
-            Some(1) => 48,
-            Some(_) => 12,
-            None => 32,
-        };
-        self.0 = if floor == 0 {
-            0
-        } else {
-            (2 * self.0).clamp(floor, 96)
-        };
-        self.0
-    }
-}
-
-// Recent target-confirmed matches pay for isolated misses. A cold
-// drafter still backs off on its first miss, even at depth one.
-fn mtp_rest(credit: &mut u8, pause: &mut LearnedPause, advance: usize) -> usize {
-    if advance > 1 {
-        *credit = (*credit + 1).min(3);
-        *pause = LearnedPause::default();
-        0
-    } else if *credit > 0 {
-        *credit -= 1;
-        0
-    } else {
-        pause.observe(Some(1))
-    }
-}
-
-#[test]
-fn mtp_pauses_only_after_exhausting_recent_hits() {
-    let mut credit = 0;
-    let mut pause = LearnedPause::default();
-    let rest =
-        [1, 1, 2, 1, 2, 3, 2, 2, 1, 1, 1, 1, 1].map(|n| mtp_rest(&mut credit, &mut pause, n));
-    assert_eq!(rest, [48, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 48, 96]);
-}
-
-#[test]
-fn learned_pauses_grow_until_a_useful_verification() {
-    let mut pause = LearnedPause::default();
-    assert_eq!(pause.observe(None), 32);
-    assert_eq!(pause.observe(None), 64);
-    assert_eq!(pause.observe(Some(2)), 96);
-    assert_eq!(pause.observe(None), 96);
-    assert_eq!(pause.observe(Some(3)), 0);
-    assert_eq!(pause.observe(Some(1)), 48);
-    assert_eq!(pause.observe(Some(6)), 0);
-    assert_eq!(pause.observe(Some(2)), 12);
-}
-
 fn capture_needed(earliest: usize, end: usize) -> bool {
     // The token at earliest is the anchor, already generated.
     end.saturating_sub(earliest + 1) >= 4
@@ -8753,6 +8676,17 @@ impl Model {
         let allow_wide_retry = execution.six12_retry_wide;
         let mut cooldown = 0;
         let mut mtp_credit = 0u8;
+        let mut time_budget = budget::Budget::default();
+        let single_us = if execution.adaptive_mtp {
+            match std::env::var("QROX_MTP_SINGLE_US") {
+                Ok(v) => v.parse::<u64>().map_err(|_| invalid())?,
+                Err(std::env::VarError::NotPresent) => 0,
+                Err(_) => return Err(invalid()),
+            }
+        } else { 0 };
+        if single_us != 0 && (N != 1 || execution.mtp == 0 || execution.mtp_history_tail) {
+            return Err(invalid());
+        }
         let mut backoff = MtpBackoff::default();
         let mut depth_cost = MtpCostGuard::default();
         let mut rejection = rejection::Rejection::default();
@@ -8978,6 +8912,7 @@ impl Model {
             let mut copied_tail = None;
             let mut mtp_cost_index = None;
             let mut proposal_elapsed = Duration::ZERO;
+            let mut budget_start = None;
             let mut margins = [0.; 5];
             let mut suffix_limit = 6;
             let mut short_draft = execution.dflash_prefix3;
@@ -9190,6 +9125,9 @@ impl Model {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
                             let begin = Instant::now();
+                            if single_us != 0 {
+                                budget_start = Some(begin);
+                            }
                             candidates.clear();
                             let plan = examples[0].as_deref().or(mtp_plan.as_deref());
                             // A complete example prefix can supply the whole speculative
@@ -10484,8 +10422,15 @@ impl Model {
                     width_policy.observe(advance);
                 }
                 if learned_batch && execution.adaptive_mtp && mtp.is_some() {
-                    mtp_limit = next_mtp_depth(mtp_depth, execution.mtp, advance);
-                    learned_resume = pos + mtp_rest(&mut mtp_credit, &mut pause, advance);
+                    if let Some(start) = budget_start {
+                        let elapsed = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                        let (next, rest) = time_budget.observe(single_us, elapsed, advance, mtp_depth, execution.mtp);
+                        mtp_limit = next;
+                        learned_resume = pos + rest;
+                    } else {
+                        mtp_limit = next_mtp_depth(mtp_depth, execution.mtp, advance);
+                        learned_resume = pos + mtp_rest(&mut mtp_credit, &mut pause, advance);
+                    }
                 } else if learned_batch && execution.adaptive_pause {
                     learned_resume = pos + pause.observe(Some(advance));
                     if trace {
@@ -10626,6 +10571,9 @@ impl Model {
                 if c.calls > 0 {
                     println!("mtp_outcome={kind} calls={} proposed={} accepted={} proposal_ms={:.2} target_ms={:.2} logits_ms={:.2} recovery_ms={:.2}", c.calls, c.proposed, c.accepted, ms(c.draft), ms(c.target), ms(c.logits), ms(c.recovery));
                 }
+            }
+            if single_us != 0 {
+                println!("mtp_single_us={single_us} mtp_budget_pauses={}", time_budget.pauses);
             }
             if execution.mtp_backoff {
                 if execution.mtp_cost_guard {
