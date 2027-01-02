@@ -2,6 +2,10 @@ name: Q8 six-column scheduling
 on:
   workflow_dispatch:
     inputs:
+      shared_pairs:
+        description: Compare shared expert two-position Q8 kernels
+        type: boolean
+        default: false
       short_reduce:
         description: Compare three and four column Q8 reductions
         type: boolean
@@ -41,12 +45,17 @@ jobs:
       - name: Compare row tile ownership
         run: |
           lscpu | grep '^Model name'
-          if [[ "${{ inputs.short_reduce }}" == true ]]; then
+          if [[ "${{ inputs.short_reduce }}" == true || "${{ inputs.shared_pairs }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::warning::AVX-512 VNNI unavailable, no measurements"
               exit 0
             fi
             export RUSTFLAGS="-C target-cpu=native"
+            if [[ "${{ inputs.shared_pairs }}" == true ]]; then
+              cargo test --locked --release --lib profile_shared_pairs -- --ignored --nocapture | tee pairs.log
+              test "$(grep -c 'shared_pairs blocks=' pairs.log)" -eq 12
+              exit 0
+            fi
             cargo test --locked --release --lib short_reductions -- --include-ignored --nocapture --test-threads=1 | tee short.log
             test "$(grep -c 'panel_short .*panels=\(768\|128\) ' short.log)" -eq 12
             exit 0

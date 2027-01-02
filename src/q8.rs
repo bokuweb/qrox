@@ -3748,6 +3748,74 @@ mod panel_reduce {
         std::println!("panel_two old_wide_ns={ns:?}");
     }
 
+    // The shared expert projects 1024 gate/up rows and 2048 down rows.
+    // Compare one resident layer and a stream through all 40 layers.
+    fn shared_pairs<const B: usize>(rows: usize, layers: usize) {
+        let n = rows / 16 * layers;
+        let panels: Vec<_> = (0..n)
+            .map(|p| {
+                Panel16::<B>::pack(
+                    &(0..16 * B)
+                        .map(|i| block(16 * B * p + i))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let x = core::array::from_fn(|i| {
+            core::array::from_fn(|j| Single::pack(&block(31 + i + B * j)))
+        });
+        let mut times: [Vec<_>; 4] = Default::default();
+        let mut actual = std::vec![[[0.; 2]; 16]; n];
+        let mut reference = actual.clone();
+        for (p, y) in panels.iter().zip(&mut reference) {
+            p.score2_impl::<false>(&x, y);
+        }
+        for t in 0..32 {
+            for i in 0..4 {
+                let m = (t + if t & 4 == 0 { i } else { 3 - i }) % 4;
+                actual.fill([[f32::NAN; 2]; 16]);
+                let start = Instant::now();
+                macro_rules! run {
+                    ($method:ident) => {
+                        for (p, y) in black_box(&panels).iter().zip(&mut actual) {
+                            p.$method(&x, y);
+                        }
+                    };
+                }
+                match m {
+                    0 => run!(score_prefix),
+                    1 => run!(score2),
+                    2 => run!(score2_full),
+                    _ => run!(score2_lane),
+                }
+                black_box(&actual);
+                let ns = start.elapsed().as_nanos();
+                if t >= 8 {
+                    times[m].push(ns);
+                }
+                for (a, b) in actual.as_flattened().iter().zip(reference.as_flattened()) {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                }
+            }
+        }
+        let ns = times.map(|mut v| {
+            v.sort_unstable();
+            (v[11] + v[12]) / 2
+        });
+        std::println!("shared_pairs blocks={B} layers={layers} prefix_pair_full_lane_ns={ns:?}");
+    }
+
+    #[test]
+    #[ignore = "shared expert two-position projection timing"]
+    fn profile_shared_pairs() {
+        for _ in 0..3 {
+            for layers in [1, 40] {
+                shared_pairs::<64>(1024, layers);
+                shared_pairs::<16>(2048, layers);
+            }
+        }
+    }
+
     fn short<const B: usize, const N: usize>(count: usize) {
         let panels: Vec<_> = (0..count)
             .map(|p| {
