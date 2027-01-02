@@ -18,6 +18,10 @@ on:
         type: boolean
         default: false
         description: Compare full and prefix-only GDN recurrence on EPYC VNNI
+      pack_long:
+        type: boolean
+        default: false
+        description: Compare four and five column GDN packing including state commit
       live_gdn:
         type: boolean
         default: false
@@ -102,6 +106,19 @@ jobs:
             cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
             for i in 1 2 3; do
               QROX_COMPARE_SCAN=1 cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
+            done
+            exit 0
+          fi
+          if [[ "${{ inputs.pack_long }}" == true ]]; then
+            grep -qw avx512_vnni /proc/cpuinfo || { echo "VNNI unavailable"; exit 0; }
+            export RUSTFLAGS="-C target-cpu=native" QROX_COMPARE_PACK_LONG=1 QROX_SCAN_COMMIT=1
+            for trial in 1 2 3 4 5; do
+              for reject in 0 1; do
+                unset QROX_SCAN_REJECT
+                if [[ "$reject" == 1 ]]; then export QROX_SCAN_REJECT=1; fi
+                cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture 2>&1 | tee gdn.log
+                grep -q '1 passed' gdn.log
+              done
             done
             exit 0
           fi
