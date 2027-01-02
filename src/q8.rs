@@ -3015,27 +3015,45 @@ impl<const B: usize> Lanes<B> {
     }
 
     pub fn score(&self, x: &[Single; B], out: &mut [f32; 16]) {
+        *out = self.columns([x])[0];
+    }
+
+    pub fn score2(&self, x: &[[Single; B]; 2], out: &mut [[f32; 2]; 16]) {
+        let [a, b] = self.columns([&x[0], &x[1]]);
+        *out = core::array::from_fn(|i| [a[i], b[i]]);
+    }
+
+    #[inline(always)]
+    fn columns<const C: usize>(&self, x: [&[Single; B]; C]) -> [[f32; 16]; C] {
         use core::arch::x86_64::*;
         // Each load spans exactly one scale row, input dword or weight vector.
+        // Keep eight partial sums per position and reuse the weight in both.
         unsafe {
-            let mut acc = [_mm512_setzero_ps(); 8];
-            for (k, input) in x.iter().enumerate() {
+            let mut acc = [[_mm512_setzero_ps(); 8]; C];
+            for k in 0..B {
                 let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
-                let scale = _mm512_mul_ps(s, _mm512_set1_ps(input.scale));
-                for (i, a) in acc.iter_mut().enumerate() {
-                    let bytes = _mm512_set1_epi32(
-                        input.values.as_ptr().cast::<i32>().add(i).read_unaligned(),
-                    );
-                    let bias = _mm512_set1_epi32(input.correction[i]);
+                let scales = x.map(|col| _mm512_mul_ps(s, _mm512_set1_ps(col[k].scale)));
+                for i in 0..8 {
                     let w = _mm512_loadu_si512(self.values[k][i].as_ptr().cast());
-                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, bytes));
-                    *a = _mm512_fmadd_ps(dot, scale, *a);
+                    for c in 0..C {
+                        let input = &x[c][k];
+                        let bytes = _mm512_set1_epi32(
+                            input.values.as_ptr().cast::<i32>().add(i).read_unaligned(),
+                        );
+                        let bias = _mm512_set1_epi32(input.correction[i]);
+                        let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, bytes));
+                        acc[c][i] = _mm512_fmadd_ps(dot, scales[c], acc[c][i]);
+                    }
                 }
             }
-            let four: [_; 4] = core::array::from_fn(|i| _mm512_add_ps(acc[i], acc[i + 4]));
-            let even = _mm512_add_ps(four[0], four[2]);
-            let odd = _mm512_add_ps(four[1], four[3]);
-            _mm512_storeu_ps(out.as_mut_ptr(), _mm512_add_ps(even, odd));
+            acc.map(|a| {
+                let four: [_; 4] = core::array::from_fn(|i| _mm512_add_ps(a[i], a[i + 4]));
+                let even = _mm512_add_ps(four[0], four[2]);
+                let odd = _mm512_add_ps(four[1], four[3]);
+                let mut result = [0.; 16];
+                _mm512_storeu_ps(result.as_mut_ptr(), _mm512_add_ps(even, odd));
+                result
+            })
         }
     }
 }
@@ -3766,6 +3784,16 @@ mod panel_reduce {
             .collect();
         let lanes: Vec<_> = weights.iter().map(Lanes::transpose).collect();
         let x = core::array::from_fn(|i| Single::pack(&block(i + 701)));
+        let pair = [x, core::array::from_fn(|i| Single::pack(&block(i + 9701)))];
+        for (panel, lane) in weights.iter().zip(&lanes) {
+            let mut got = [[0.; 2]; 16];
+            lane.score2(&pair, &mut got);
+            for (c, col) in pair.iter().enumerate() {
+                let mut want = [0.; 16];
+                panel.score(col, &mut want);
+                assert_eq!(got.map(|v| v[c].to_bits()), want.map(f32::to_bits));
+            }
+        }
         let mut times: [Vec<_>; 2] = Default::default();
         let mut reference = std::vec![[0.;16];count];
         let mut out = reference.clone();
@@ -3774,12 +3802,12 @@ mod panel_reduce {
                 let start = Instant::now();
                 if mode == 0 {
                     for (w, y) in black_box(&weights).iter().zip(&mut reference) {
-                        w.score(&x, y);
+                        w.score(&pair[0], y);
                     }
                     black_box(&reference);
                 } else {
                     for (w, y) in black_box(&lanes).iter().zip(&mut out) {
-                        w.score(&x, y);
+                        w.score(&pair[0], y);
                     }
                     black_box(&out);
                 }

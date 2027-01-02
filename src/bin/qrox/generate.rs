@@ -365,6 +365,14 @@ struct Model {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
+    pair_lanes: bool,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
     head_lanes: Option<Vec<qrox::q8::Lanes<64>>>,
     #[cfg(all(
         target_arch = "x86_64",
@@ -1317,6 +1325,15 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let unroll_heads = flags("QROX_MTP_UNROLL_HEAD", "0")?;
+    let [pair_lanes] = flags("QROX_HEAD_LANES_PAIR", "0")?
+        .try_into()
+        .map_err(|_| invalid())?;
+    if pair_lanes && (!head_lanes || pair_head != 0 || unroll_heads.contains(&true)
+        || reject_head.contains(&true) || flash_reject.contains(&true))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "QROX_HEAD_LANES_PAIR requires lane weights and no other pair or reject head"));
+    }
     if unroll_heads.contains(&true) && (!NATIVE_VNNI || pair_head != 0) {
         return Err(invalid());
     }
@@ -1679,6 +1696,14 @@ pub fn run(
         out,
         coarse: None,
         mtp_coarse: None,
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        pair_lanes,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -2977,7 +3002,7 @@ pub fn run(
                             .map(|rows| qrox::q8::Lanes::transpose(&qrox::q8::Head16::pack(rows)))
                             .collect::<Vec<_>>()
                     });
-                    println!("head_lanes_pack_ms={:.2} head_lanes_bytes={}",
+                    println!("head_lanes_pack_ms={:.2} head_lanes_bytes={} pair_lanes={pair_lanes}",
                         start.elapsed().as_secs_f64() * 1e3,
                         std::mem::size_of_val(panels.as_slice()));
                     model.head_lanes = Some(panels);
@@ -8380,6 +8405,16 @@ impl Model {
     ) -> io::Result<([u64; 2], usize)> {
         if let Some(head) = &self.coarse {
             return head.greedy(&self.out.blocks, x).map(|ids| (ids, 0));
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let (true, Some(panels)) = (self.pair_lanes, &self.head_lanes) {
+            return crate::parallel::vnni::lanes_two(panels, x).map(|ids| (ids, 0));
         }
         #[cfg(all(
             target_arch = "x86_64",

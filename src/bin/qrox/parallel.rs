@@ -249,6 +249,20 @@ pub mod vnni {
         Ok(id)
     }
 
+    pub fn lanes_two(w: &[q8::Lanes<64>], x: &[Block]) -> std::io::Result<[u64; 2]> {
+        if x.len() != 128 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let input =
+            std::array::from_fn(|c| std::array::from_fn(|i| q8::Single::pack(&x[c * 64 + i])));
+        reduce_scores::<2, 256>(w.len() * 16, |start, rows| {
+            for (panel, y) in w[start / 16..].iter().zip(rows.as_chunks_mut::<16>().0) {
+                panel.score2(&input, y);
+            }
+            true
+        })
+    }
+
     pub fn panel_two(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; 2]> {
         if x.len() != 128 {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -882,29 +896,34 @@ pub mod vnni {
             let start = Instant::now();
             let lanes: Vec<_> = panels.iter().map(q8::Lanes::transpose).collect();
             let transpose_ms = start.elapsed().as_millis();
-            let mut times = [[0u128; 15]; 3];
-            for rep in 0..18 {
-                let x = &w[rep * 64..][..64];
-                let mut ids = [0; 3];
-                for j in 0..3 {
-                    let mode = (rep + j) % 3;
-                    let start = Instant::now();
-                    ids[mode] = pool.install(|| match mode {
-                        0 => greedy::<1>(&w, x).unwrap()[0],
-                        1 => head16(&panels, x).unwrap(),
-                        _ => head_lanes(&lanes, x).unwrap(),
-                    });
-                    if rep >= 3 {
-                        times[mode][rep - 3] = start.elapsed().as_micros();
+            for width in [1, 2] {
+                let mut times = [[0u128; 15]; 3];
+                for rep in 0..18 {
+                    let x = &w[rep * 64..][..64 * width];
+                    let mut ids = [[0; 2]; 3];
+                    for j in 0..3 {
+                        let mode = (rep + j) % 3;
+                        let start = Instant::now();
+                        ids[mode] = pool.install(|| match (width, mode) {
+                            (1, 0) => [greedy::<1>(&w, x).unwrap()[0], 0],
+                            (1, 1) => [head16(&panels, x).unwrap(), 0],
+                            (1, _) => [head_lanes(&lanes, x).unwrap(), 0],
+                            (_, 0) => trimmed_greedy::<2>(&w, x).unwrap(),
+                            (_, 1) => panel_two(&panels, x).unwrap(),
+                            _ => lanes_two(&lanes, x).unwrap(),
+                        });
+                        if rep >= 3 {
+                            times[mode][rep - 3] = start.elapsed().as_micros();
+                        }
                     }
+                    assert_eq!(ids, [ids[0]; 3]);
                 }
-                assert_eq!(ids, [ids[0]; 3]);
+                let med = times.map(|mut t| {
+                    t.sort_unstable();
+                    t[7]
+                });
+                println!("head_lanes width={width} threads={threads} rows={rows} panel_ms={panel_ms} transpose_ms={transpose_ms} raw_panel_lanes_us={med:?}");
             }
-            let med = times.map(|mut t| {
-                t.sort_unstable();
-                t[7]
-            });
-            println!("head_lanes threads={threads} rows={rows} panel_ms={panel_ms} transpose_ms={transpose_ms} raw_panel_lanes_us={med:?}");
             return;
         }
         pool.install(|| run_profiles(&w, threads, rows));
@@ -1249,6 +1268,8 @@ pub mod vnni {
                 .collect();
             let [id] = greedy::<1>(&w[..64 * 528], &w[..64]).unwrap();
             let lanes: Vec<_> = stripes.iter().map(q8::Lanes::transpose).collect();
+            assert_eq!(lanes_two(&lanes, &w[..128]).unwrap(), panel_two(&stripes, &w[..128]).unwrap());
+            assert!(lanes_two(&lanes, &w[..127]).is_err());
             assert_eq!(head_lanes(&lanes, &w[..64]).unwrap(), id);
             assert!(head_lanes(&lanes, &w[..63]).is_err());
             assert_eq!(head16(&stripes, &w[..64]).unwrap(), id);
