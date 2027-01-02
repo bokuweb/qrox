@@ -9,7 +9,16 @@ export QROX_PREDICT=$(awk '{n+=NF} END {print n+0}' "$QROX_EXPECT_IDS")
 ((QROX_PREDICT >= 2))
 a=${4:-0,95,80}
 b=${5:-0,95,55}
-if [[ ${QROX_COMPARE_CALIBRATE:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 1 ]]; then
+    [[ ${QROX_COMPARE_CALIBRATE:-0} == 0 ]] || exit 2
+    a=${4:-50,95,80}
+    b=$a
+    case ${QROX_POLICY_ORDER:-ABBA} in
+        ABBA) export QROX_MTP_PAIR_PRICE=0,1,1,0 ;;
+        BAAB) export QROX_MTP_PAIR_PRICE=1,0,0,1 ;;
+        *) exit 2 ;;
+    esac
+elif [[ ${QROX_COMPARE_CALIBRATE:-0} == 1 ]]; then
     b=$a
     case ${QROX_POLICY_ORDER:-ABBA} in
         ABBA) export QROX_MTP_CALIBRATE=0,1,1,0 ;;
@@ -50,6 +59,9 @@ for policy in "$a" "$b"; do
 done
 IFS=, read -r af ae ak <<<"$a"
 IFS=, read -r bf be bk <<<"$b"
+if [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 1 ]]; then
+    (( af > 0 && af < ae )) || { echo "pair pricing needs 0 < first < extend" >&2; exit 2; }
+fi
 t=${QROX_THREADS:-32}
 [[ $t =~ ^[1-9][0-9]*$ ]] || exit 2
 work=$(mktemp -d)
@@ -61,6 +73,14 @@ export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+if [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 1 ]]; then
+    awk -v pattern="$QROX_MTP_PAIR_PRICE" '
+        BEGIN { split(pattern, enabled, ",") }
+        /^mtp_pair_price=true$/ { ++active }
+        /^seq=0 ids=/ { if (active != enabled[++n]) bad=1; active=0 }
+        END { if (bad || n!=4 || active) exit 1 }
+    ' "$work/run"
+fi
 if [[ ${QROX_COMPARE_CALIBRATE:-0} == 1 ]]; then
     awk -v pattern="$QROX_MTP_CALIBRATE" '
         BEGIN { split(pattern, enabled, ",") }
@@ -110,4 +130,4 @@ done
 if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 || ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$work/run"
 fi
-grep -E '^(mtp_(calibrate|low_window|single_window|single_pairs|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"
+grep -E '^(mtp_(pair_price|outcome|calibrate|low_window|single_window|single_pairs|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"

@@ -40,3 +40,54 @@ fn misses_raise_floors_and_expire_after_eight_verified_attempts() {
     }
     assert!((c.adjust(gates)[1] - 0.5).abs() < 1e-6);
 }
+
+// Compare one scalar correction with a two-column verification that
+// commits 1+p tokens in expectation. Short medians limit cold-start noise.
+#[derive(Default)]
+pub(super) struct PairPrice {
+    samples: [[u64; 5]; 2],
+    count: [usize; 2],
+}
+
+impl PairPrice {
+    pub fn record(&mut self, pair: bool, time: std::time::Duration) {
+        let i = usize::from(pair);
+        let ns = time.as_nanos().min(u64::MAX as u128) as u64;
+        if ns > 0 {
+            self.samples[i][self.count[i] % 5] = ns;
+            self.count[i] += 1;
+        }
+    }
+
+    pub fn floor(&self) -> f32 {
+        if self.count.iter().any(|&n| n < 3) {
+            return 0.;
+        }
+        let [scalar, pair] = std::array::from_fn(|i| {
+            let mut times = self.samples[i];
+            let n = self.count[i].min(5);
+            times[..n].sort_unstable();
+            times[n / 2] as f64
+        });
+        (pair / scalar - 1.).clamp(0., 1.) as f32
+    }
+}
+
+#[test]
+fn pair_price_ignores_cold_outlier_and_expires_slow_pairs() {
+    use std::time::Duration;
+    let mut window = PairPrice::default();
+    for ms in [500, 10, 10] {
+        window.record(false, Duration::from_millis(ms));
+    }
+    for ms in [300, 18] {
+        window.record(true, Duration::from_millis(ms));
+    }
+    assert_eq!(window.floor(), 0.);
+    window.record(true, Duration::from_millis(18));
+    assert_eq!(window.floor(), 0.8);
+    for _ in 0..3 {
+        window.record(true, Duration::from_millis(9));
+    }
+    assert_eq!(window.floor(), 0.);
+}

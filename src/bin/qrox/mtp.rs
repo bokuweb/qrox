@@ -842,6 +842,11 @@ impl Confidence {
         self
     }
 
+    // Never suppress an opportunity to draft a longer chain based on pair costs.
+    pub fn price_single(self, floor: f32) -> Self {
+        self.raise_first(floor.min(self.extend))
+    }
+
     pub fn raise_first(mut self, floor: f32) -> Self {
         self.first = self.first.max(floor);
         self
@@ -919,6 +924,15 @@ impl Confidence {
         let next = if self.probe_at == scored + 1 { next.max(self.probe_floor) } else { next };
         (prefix < floor, prefix >= next)
     }
+}
+
+#[test]
+fn pair_price_preserves_manual_floor_and_long_chains() {
+    let base = Confidence::new(50, 80, 95, 0).unwrap();
+    assert_eq!(base.price_single(0.1).thresholds(0, 0.49), (true, false));
+    assert_eq!(base.price_single(0.7).thresholds(0, 0.6), (true, false));
+    assert_eq!(base.price_single(1.).thresholds(0, 0.95), (false, true));
+    assert_eq!(base.price_single(1.).thresholds(1, 0.8), (false, false));
 }
 
 #[test]
