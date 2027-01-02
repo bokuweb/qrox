@@ -176,6 +176,84 @@ fn replay_policy(
     stats
 }
 
+// Keep the prefix with the largest expected savings over scalar decoding.
+// Already scored drafts are sunk. Later cumulative masses cannot increase.
+fn surplus(prefix: &[f32], ms: &[f64; 6], draft: f64, recovery: f64) -> (usize, usize) {
+    let mut best = 0.;
+    let mut live = 0;
+    let mut scored = 0;
+    let mut sum = 0.;
+    for &mass in prefix {
+        scored += 1;
+        let p = f64::from(mass);
+        sum += p;
+        let gain = |end: usize| {
+            let extra = (end - scored) as f64;
+            ms[0] * (sum + extra * p) - (ms[end] - ms[0]) - recovery * (1. - p) - draft * extra
+        };
+        if gain(scored) > best {
+            best = gain(scored);
+            live = scored;
+        }
+        if !(scored + 1..=prefix.len()).any(|end| gain(end) > best) {
+            break;
+        }
+    }
+    (live, scored)
+}
+
+fn replay_surplus(rows: &[Row], ms: &[f64; 6], draft: f64, recovery: f64, budget: f64) -> Stats {
+    let mut s = Stats::default();
+    let mut pos = 0;
+    let mut balance = budget * ms[0];
+    while pos < rows.len() {
+        if balance <= 0. {
+            s.passes += rows.len() - pos;
+            s.columns += rows.len() - pos;
+            s.widths[0] += rows.len() - pos;
+            break;
+        }
+        let row = &rows[pos];
+        let cap = row.prefix.len().min(rows.len() - pos - 1);
+        let (live, scored) = surplus(&row.prefix[..cap], ms, draft, recovery);
+        let hits = live.min(row.hits);
+        let rejected = usize::from(hits < live);
+        s.scored += scored;
+        s.passes += 1;
+        s.columns += live + 1;
+        s.widths[live] += 1;
+        s.rejected += rejected;
+        for n in &mut s.accepted[..hits] {
+            *n += 1;
+        }
+        balance += ms[0] * (1 + hits) as f64
+            - ms[live]
+            - draft * scored as f64
+            - recovery * rejected as f64;
+        pos += hits + 1;
+    }
+    s
+}
+
+#[test]
+fn surplus_accounts_for_pruning_and_nonuniform_widths() {
+    let ms = [10., 19., 20., 39., 48., 57.];
+    assert_eq!(surplus(&[0.8, 0.8], &ms, 1., 0.), (2, 2));
+    assert_eq!(surplus(&[0.8, 0.8], &ms, 7., 0.), (0, 1));
+    assert_eq!(surplus(&[1., 0.01], &ms, 1., 0.), (1, 2));
+    assert_eq!(surplus(&[], &ms, 1., 0.), (0, 0));
+    let rows = (0..5)
+        .map(|_| Row {
+            hits: 0,
+            rank: 2,
+            prefix: vec![1.; 5],
+        })
+        .collect::<Vec<_>>();
+    let s = replay_surplus(&rows, &ms, 1., 2., 1.);
+    assert_eq!(s.widths, [4, 0, 1, 0, 0, 0]);
+    assert_eq!(s.cost(&ms, 1., 2.), 64.);
+}
+
 // Tune only on the calibration trace. Replay the chosen thresholds unchanged
 // on held-out prompts. The final bonus and discarded draft steps still count.
 fn tune_tail(
@@ -412,6 +490,11 @@ fn main() {
             let (draft, recovery) = costs.split_once(',').expect("draft,recovery");
             let [draft, recovery] = [draft, recovery].map(|s| s.parse::<f64>().unwrap());
             assert!([draft, recovery].iter().all(|x| x.is_finite() && *x >= 0.));
+            for budget in [0., 0.5, 1., f64::INFINITY] {
+                let stats = replay_surplus(&rows, &ms, draft, recovery, budget);
+                let cost = stats.cost(&ms, draft, recovery);
+                println!("surplus_budget={budget} simulated_ms={cost:.2} {stats:?}");
+            }
             if tune {
                 let (cost, extend, keep, first) = (0..=100)
                     .step_by(5)
