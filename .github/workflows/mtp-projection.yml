@@ -123,9 +123,11 @@ jobs:
           lscpu | grep '^Model name'
           if [[ "${{ inputs.pair_sum }}" == true ]]; then
             if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then
-              cargo test --release --locked --bin qrox profile_pair_sum -- --ignored --nocapture | tee sums.log
-              test "$(grep -c 'pair_sum steps=' sums.log)" -eq 7
-              grep -q '1 passed; 0 failed' sums.log
+              for trial in 1 2 3; do
+                cargo test --release --locked --bin qrox profile_pair_sum -- --ignored --nocapture | tee sums.log
+                test "$(grep -c 'pair_sum steps=' sums.log)" -eq 7
+                grep -q '1 passed; 0 failed' sums.log
+              done
             fi
             exit 0
           fi

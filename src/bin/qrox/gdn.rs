@@ -697,8 +697,8 @@ fn profile_pair_sum() {
         z: Vec::new(),
     });
     let state: Vec<_> = (0..H * D * D).map(|_| value()).collect();
-    let mut rows = [state.clone(), state.clone()];
-    let mut outputs = [vec![[[0.; D]; 6]; H], vec![[[0.; D]; 6]; H]];
+    let mut rows = std::array::from_fn::<_, 4, _>(|_| state.clone());
+    let mut outputs = std::array::from_fn::<_, 4, _>(|_| vec![[[0.; D]; 6]; H]);
     for (steps, fixed, separate) in [
         (2, true, true),
         (2, false, true),
@@ -708,10 +708,10 @@ fn profile_pair_sum() {
         (6, false, true),
         (6, false, false),
     ] {
-        let mut times = [Vec::new(), Vec::new()];
+        let mut times = std::array::from_fn::<_, 4, _>(|_| Vec::new());
         for i in 0..68 {
-            for j in 0..2 {
-                let mode = (i + j) % 2;
+            for j in 0..4 {
+                let mode = (i + j) % 4;
                 if !separate {
                     rows[mode].copy_from_slice(&state);
                 }
@@ -720,10 +720,30 @@ fn profile_pair_sum() {
                     let src = separate.then(|| &state[head * D * D..][..D * D]);
                     let y = &mut outputs[mode][head];
                     match (fixed, mode) {
-                        (true, 0) => keep_six::<true, false>(&inputs, head, src, dst, y, steps),
-                        (true, _) => keep_six::<true, true>(&inputs, head, src, dst, y, steps),
-                        (false, 0) => keep_six::<false, false>(&inputs, head, src, dst, y, steps),
-                        (false, _) => keep_six::<false, true>(&inputs, head, src, dst, y, steps),
+                        (true, 0) => {
+                            keep_six::<true, false, false>(&inputs, head, src, dst, y, steps)
+                        }
+                        (true, 1) => {
+                            keep_six::<true, true, false>(&inputs, head, src, dst, y, steps)
+                        }
+                        (true, 2) => {
+                            keep_six::<true, false, true>(&inputs, head, src, dst, y, steps)
+                        }
+                        (true, _) => {
+                            keep_six::<true, true, true>(&inputs, head, src, dst, y, steps)
+                        }
+                        (false, 0) => {
+                            keep_six::<false, false, false>(&inputs, head, src, dst, y, steps)
+                        }
+                        (false, 1) => {
+                            keep_six::<false, true, false>(&inputs, head, src, dst, y, steps)
+                        }
+                        (false, 2) => {
+                            keep_six::<false, false, true>(&inputs, head, src, dst, y, steps)
+                        }
+                        (false, _) => {
+                            keep_six::<false, true, true>(&inputs, head, src, dst, y, steps)
+                        }
                     }
                 }
                 black_box((&rows[mode], &outputs[mode]));
@@ -732,27 +752,29 @@ fn profile_pair_sum() {
                 }
             }
             if i == 0 {
-                assert!(rows[0]
-                    .iter()
-                    .zip(&rows[1])
-                    .all(|(a, b)| a.to_bits() == b.to_bits()));
-                let bits = |m: usize| {
-                    outputs[m]
+                for m in 1..4 {
+                    assert!(rows[0]
                         .iter()
-                        .flatten()
-                        .flatten()
-                        .map(|v| v.to_bits())
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(bits(0), bits(1));
+                        .zip(&rows[m])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    let bits = |m: usize| {
+                        outputs[m]
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(0), bits(m));
+                }
             }
         }
         for t in &mut times {
             t.sort_unstable();
         }
         println!(
-            "pair_sum steps={steps} fixed={fixed} separate={separate} old_ns={} new_ns={}",
-            times[0][32], times[1][32]
+            "pair_sum steps={steps} fixed={fixed} separate={separate} old_ns={} pair_ns={} late_ns={} both_ns={}",
+            times[0][32], times[1][32], times[2][32], times[3][32]
         );
     }
 }
@@ -763,7 +785,7 @@ fn profile_pair_sum() {
     target_arch = "x86_64",
     target_feature = "avx512f"
 ))]
-fn keep_six<const TWO: bool, const PAIR_SUM: bool>(
+fn keep_six<const TWO: bool, const PAIR_SUM: bool, const LATE: bool>(
     inputs: &[Input; 6],
     head: usize,
     source: Option<&[f32]>,
@@ -819,6 +841,13 @@ fn keep_six<const TWO: bool, const PAIR_SUM: bool>(
                 std::array::from_fn(|i| _mm512_loadu_ps(src[r].as_ptr().add(16 * i)))
             });
             for (&(q, k, v, decay, beta), dst) in args[..steps].iter().zip(y.iter_mut()) {
+                // Keep invariant Q/K vectors out of the preheader. Hoisting
+                // 32 vectors for two positions spills most of them to the stack.
+                let (q, k) = if LATE {
+                    (black_box(q), black_box(k))
+                } else {
+                    (q, k)
+                };
                 let mut pred = [_mm512_setzero_ps(); 2];
                 for i in 0..8 {
                     let key = _mm512_loadu_ps(k.as_ptr().add(16 * i));
@@ -827,9 +856,12 @@ fn keep_six<const TWO: bool, const PAIR_SUM: bool>(
                         pred[r] = _mm512_fmadd_ps(live[r][i], key, pred[r]);
                     }
                 }
-                let sums = if PAIR_SUM { pair_sum(pred) } else { pred.map(lane_sum) };
-                let delta =
-                    [0, 1].map(|r| _mm512_set1_ps((v[j * 2 + r] - sums[r]) * beta));
+                let sums = if PAIR_SUM {
+                    pair_sum(pred)
+                } else {
+                    pred.map(lane_sum)
+                };
+                let delta = [0, 1].map(|r| _mm512_set1_ps((v[j * 2 + r] - sums[r]) * beta));
                 let mut out = [_mm512_setzero_ps(); 2];
                 for i in 0..8 {
                     let key = _mm512_loadu_ps(k.as_ptr().add(16 * i));
@@ -839,7 +871,11 @@ fn keep_six<const TWO: bool, const PAIR_SUM: bool>(
                         out[r] = _mm512_fmadd_ps(live[r][i], query, out[r]);
                     }
                 }
-                let sums = if PAIR_SUM { pair_sum(out) } else { out.map(lane_sum) };
+                let sums = if PAIR_SUM {
+                    pair_sum(out)
+                } else {
+                    out.map(lane_sum)
+                };
                 for r in 0..2 {
                     dst[2 * j + r] = sums[r] * (D as f32).sqrt().recip();
                 }
@@ -1525,7 +1561,7 @@ impl Layer {
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         if KEEP_SIX.get() {
-            return keep_six::<false, false>(inputs, head, None, rows, y, steps);
+            return keep_six::<false, false, false>(inputs, head, None, rows, y, steps);
         }
         // Six causal updates on 8 KiB before moving to the next
         // rows. Gate only after a full head is available for RMS.
@@ -1594,9 +1630,9 @@ impl Layer {
                         let inputs = inputs.as_slice().try_into().unwrap();
                         let y = y.as_mut_slice().try_into().unwrap();
                         if fixed {
-                            keep_six::<true, false>(inputs, head, Some(old), rows, y, steps);
+                            keep_six::<true, false, false>(inputs, head, Some(old), rows, y, steps);
                         } else {
-                            keep_six::<false, false>(inputs, head, Some(old), rows, y, steps);
+                            keep_six::<false, false, false>(inputs, head, Some(old), rows, y, steps);
                         }
                     }
                 } else {
