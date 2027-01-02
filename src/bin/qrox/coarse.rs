@@ -48,6 +48,7 @@ pub struct Head {
 
 struct Found<const N: usize> {
     floor: [f32; N],
+    seed: [usize; N],
     rows: [Vec<(f32, usize)>; N],
     finite: bool,
 }
@@ -150,9 +151,30 @@ impl Head {
         }
         let mut jobs = Vec::new();
         for c in 0..N {
-            let floor = parts
+            let leader = parts
                 .iter()
-                .fold(f32::NEG_INFINITY, |m, p| m.max(p.floor[c]));
+                .max_by(|a, b| a.floor[c].total_cmp(&b.floor[c]))?;
+            let mut floor = leader.floor[c];
+            // One exact score can remove the uncertainty on the lower side.
+            // Keep equal upper bounds for the usual lowest-ID tie break.
+            if matches!(self.bound, Bound::Proven | Bound::Six)
+                && norms[c] > 0.
+                && parts
+                    .iter()
+                    .flat_map(|p| &p.rows[c])
+                    .filter(|(ceiling, _)| *ceiling >= floor)
+                    .nth(16)
+                    .is_some()
+            {
+                let id = leader.seed[c];
+                let mut score = [f32::NAN];
+                q8::matvec(&w[id * B..][..B], &x[c * B..][..B], &mut score);
+                self.rescored.fetch_add(1, Relaxed);
+                if !score[0].is_finite() {
+                    return None;
+                }
+                floor = floor.max(score[0]);
+            }
             jobs.extend(
                 parts
                     .iter()
@@ -197,6 +219,7 @@ fn scan<const N: usize, const BYTES: usize>(
 ) -> Found<N> {
     let mut found = Found {
         floor: [f32::NEG_INFINITY; N],
+        seed: [0; N],
         rows: std::array::from_fn(|_| Vec::new()),
         finite: norms.iter().all(|n| n.is_finite()),
     };
@@ -210,7 +233,10 @@ fn scan<const N: usize, const BYTES: usize>(
             let high: [f32; 16] = std::array::from_fn(|r| y[c][r] + reach[r]);
             found.finite &= low.iter().chain(&high).all(|v| v.is_finite());
             let floor = low.iter().fold(found.floor[c], |m, &v| m.max(v));
-            found.floor[c] = floor;
+            if floor > found.floor[c] {
+                found.seed[c] = start + i * 16 + low.iter().position(|&v| v == floor).unwrap();
+                found.floor[c] = floor;
+            }
             if high.iter().any(|&v| v >= floor) {
                 found.rows[c].extend(
                     high.iter()
@@ -227,6 +253,58 @@ fn scan<const N: usize, const BYTES: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires QROX_Q8_OUTPUT and QROX_Q8_INPUTS, run in release mode"]
+    fn profile_exact_head_replay() {
+        use crate::parallel::read_profile_blocks as read;
+        use std::time::Instant;
+        let w = read(std::env::var_os("QROX_Q8_OUTPUT").unwrap());
+        let inputs = read(std::env::var_os("QROX_Q8_INPUTS").unwrap());
+        assert_eq!(w.len(), 248320 * B);
+        assert!(!inputs.is_empty() && inputs.len().is_multiple_of(B));
+        let now = Instant::now();
+        let expected: Vec<_> = inputs
+            .chunks_exact(B)
+            .map(|x| crate::parallel::greedy::<1>(&w, x).unwrap())
+            .collect();
+        eprintln!(
+            "full columns={} us={}",
+            expected.len(),
+            now.elapsed().as_micros()
+        );
+        for bound in [Bound::Proven, Bound::Six] {
+            let mut head = Head::pack(&w, bound).unwrap();
+            head.pause = 0;
+            let now = Instant::now();
+            for (x, id) in inputs.chunks_exact(B).zip(&expected) {
+                assert_eq!(head.greedy::<1>(&w, x).unwrap(), *id);
+            }
+            eprintln!(
+                "{bound:?} us={} stats={:?}",
+                now.elapsed().as_micros(),
+                head.take_stats()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_seed_prunes_overlapping_intervals_and_keeps_lowest_tie() {
+        let block = |values| Block {
+            scale: 0x3c00u16.to_le_bytes(),
+            values,
+        };
+        let x = vec![block([1; 32]); B];
+        // Scores per element: winners 108 in [96,108], others
+        // 96.5 in [90.5,96.5]. Only the exact score resolves the overlap.
+        let mut w = vec![block(std::array::from_fn(|j| if j < 16 { 88 } else { 105 })); 512 * B];
+        for id in [7, 501] {
+            w[id * B..][..B].fill(block([108; 32]));
+        }
+        let head = Head::pack(&w, Bound::Proven).unwrap();
+        assert_eq!(head.greedy::<1>(&w, &x).unwrap(), [7]);
+        assert_eq!(head.take_stats(), [1, 3, 0]);
+    }
 
     struct Random(u32);
     impl Random {
