@@ -529,6 +529,11 @@ pub fn matvec_gfni_packed<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32
     stream_layout::<K, false, false, 0, 2, 64, true, true, false>(w, x, y)
 }
 
+/// Convert all four half scales in one F16C instruction, retaining block order.
+pub fn matvec_gfni_group<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    stream_layout::<K, false, true, 0, 2, 64, true, true, false>(w, x, y)
+}
+
 /// Same arithmetic as matvec_gfni_packed. Prefetch four output tiles
 /// ahead, keeping all reads within the current weight slice.
 pub fn matvec_gfni_packed_pf4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
@@ -740,7 +745,7 @@ fn blocks4_matches_single() {
                 stream_layout::<K, false, false, 0, 0, 64, false, false, true>,
                 stream_layout::<K, false, false, 0, 0, 64, false, true, true>,
                 stream_layout::<K, true, false, 0, 2, 64, true, true, false>,
-                stream_layout::<K, false, true, 0, 2, 64, true, true, false>,
+                matvec_gfni_group::<K>,
                 stream_layout::<K, true, true, 0, 2, 64, true, true, false>,
             ] {
                 assert!(f(data, &x, &mut actual[..n]));
@@ -1901,7 +1906,7 @@ fn profile_q6_stream() {
             stream_layout::<K, false, false, 0, 0, 64, false, true, false>,
             stream_layout::<K, false, false, 0, 0, 64, false, true, true>,
             stream_layout::<K, true, false, 0, 2, 64, true, true, false>,
-            stream_layout::<K, false, true, 0, 2, 64, true, true, false>,
+            matvec_gfni_group::<K>,
             stream_layout::<K, true, true, 0, 2, 64, true, true, false>,
         ];
         let mut y = vec![0.; rows];

@@ -1222,6 +1222,7 @@ pub fn run(
     let align_flags = flags("QROX_MTP_ALIGN_PAIR", "0")?;
     let ahead_flags = flags("QROX_MTP_AHEAD_PAIR", "0")?;
     let gate_gfni_flags = flags("QROX_Q6_GFNI_GATE", "0")?;
+    let packed_group_flags = flags("QROX_Q6_GFNI_GROUP", "0")?;
     let packed_pf4_flags = flags("QROX_Q6_GFNI_PF4", "0")?;
     let packed_gfni_flags = flags("QROX_Q6_GFNI_PACKED", "0")?;
     let gfni6_flags = flags("QROX_Q6_GFNI_DOWN", "0")?;
@@ -1995,7 +1996,12 @@ pub fn run(
             && packed_gfni_flags[round % packed_gfni_flags.len()];
         let packed_gate = packed_gfni || (cfg!(target_feature = "gfni") && !six && q6_blocks4
             && gate_gfni_flags[round % gate_gfni_flags.len()]);
+        let packed_group = packed_gate && cfg!(target_feature = "f16c")
+            && packed_group_flags[round % packed_group_flags.len()];
         let packed_pf4 = packed_gate && packed_pf4_flags[round % packed_pf4_flags.len()];
+        if packed_group && packed_pf4 {
+            return Err(invalid());
+        }
         let q6_gfni_down = !packed_gfni && cfg!(target_feature = "gfni") && !six && q6_blocks4
             && gfni6_flags[round % gfni6_flags.len()];
         let q6_shuffle_down = !packed_gfni && !q6_gfni_down && !six && q6_blocks4 && shuffle6_flags[round % shuffle6_flags.len()];
@@ -2148,6 +2154,7 @@ pub fn run(
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
             crate::moe::Q6_ROW_GATE.set(q6_row_gate);
+            crate::moe::Q6_PACKED_GROUP.set(packed_group);
             crate::moe::Q6_PACKED_PF4.set(packed_pf4);
             crate::moe::Q6_GFNI_PACKED.set([packed_gate, packed_gfni]);
             crate::moe::Q6_PACKED_CALLS.set([0; 2]);
@@ -3004,6 +3011,7 @@ pub fn run(
             println!("q6_align_pair={align_pair} calls={align_calls}");
             println!("q6_ahead_pair={ahead_pair} calls={ahead_calls}");
             println!("q6_gfni_gate={packed_gate}");
+            println!("q6_gfni_group={packed_group}");
             println!("q6_gfni_pf4={packed_pf4}");
             println!("q6_gfni_packed={packed_gfni} gate_up={} down={}", packed_calls[0], packed_calls[1]);
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");

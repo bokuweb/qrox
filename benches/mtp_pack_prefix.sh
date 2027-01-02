@@ -46,6 +46,10 @@ elif [[ ${QROX_COMPARE_SCALE_PAIR:-0} == 1 ]]; then
 elif [[ ${QROX_COMPARE_TUNED_PAIR:-0} == 1 ]]; then
   export QROX_MTP_STACK_PAIR=1 QROX_MTP_Q6_TWO=both QROX_MTP_TUNED_PAIR=$QROX_PACK_PREFIX
   export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_GFNI_GROUP:-0} == 1 ]]; then
+  export QROX_PROFILE_Q6_DECODE=1 QROX_Q6_GFNI_PACKED=1 QROX_Q6_GFNI_PF4=0
+  export QROX_Q6_BLOCKS4=1 QROX_Q6_GFNI_GROUP=$QROX_PACK_PREFIX
+  export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_GFNI_PF4:-0} == 1 ]]; then
   export QROX_PROFILE_Q6_DECODE=1 QROX_Q6_GFNI_PACKED=0
   export QROX_Q6_BLOCKS4=1 QROX_Q6_GFNI_GATE=1 QROX_Q6_GFNI_PF4=$QROX_PACK_PREFIX
@@ -108,6 +112,13 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     if ($1!="mtp_busy_split=" (busy[++nbusy]+0 ? "true":"false")) bad=1
 }
 /^mtp_expert_width=3 calls=[1-9]/ { nwide++ }
+/^q6_gfni_group=/ && ENVIRON["QROX_COMPARE_GFNI_GROUP"]==1 {
+    split(ENVIRON["QROX_Q6_GFNI_GROUP"], group_modes, ",")
+    if ($1!="q6_gfni_group=" (group_modes[++group_round]+0 ? "true":"false")) bad=1
+}
+/^q6_gfni_packed=/ && ENVIRON["QROX_COMPARE_GFNI_GROUP"]==1 {
+    if (++group_counts!=group_round || $1!="q6_gfni_packed=true" || $3!~/^down=[1-9][0-9]*$/ || $2!~/^gate_up=[1-9][0-9]*$/) bad=1
+}
 /^q6_gfni_pf4=/ && ENVIRON["QROX_COMPARE_GFNI_PF4"]==1 {
     split(ENVIRON["QROX_Q6_GFNI_PF4"], pf4_modes, ",")
     if ($1!="q6_gfni_pf4=" (pf4_modes[++pf4_round]+0 ? "true":"false")) bad=1
@@ -266,6 +277,7 @@ END {
     if (ENVIRON["QROX_COMPARE_BUSY_SPLIT"]==1 && nbusy!=9) bad=1
     if (ENVIRON["QROX_COMPARE_SINGLE45"]==1 && n45!=9) bad=1
     if (ENVIRON["QROX_COMPARE_TRIPLE"]==1 && (ntriple!=9 || nwide!=9)) bad=1
+    if (ENVIRON["QROX_COMPARE_GFNI_GROUP"]==1 && (group_counts!=9 || group_round!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_PF4"]==1 && (pf4_counts!=9 || pf4_round!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_GATE"]==1 && (gate_counts!=9 || gate_round!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_PACKED"]==1 && npk!=9) bad=1
@@ -288,10 +300,10 @@ END {
     }
     exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && (gate!=9 || dual!=9*ENVIRON["QROX_DUAL_GATE"])) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "profile counters or run order differ" >&2
-    grep -E '^(q6_gfni_pf4=|q6_gfni_packed=|q6_align_pair=|q6_early_pair=|q6_tuned_pair=|q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
+    grep -E '^(q6_gfni_group=|q6_gfni_pf4=|q6_gfni_packed=|q6_align_pair=|q6_early_pair=|q6_tuned_pair=|q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
     exit 1
 }
 if [[ ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$log"
 fi
-grep -E '^(mtp_busy_split=|mtp_expert_phases=|q8_bias=|q6_align_pair=|q6_early_pair=|q6_ahead_pair=|q6_scale_pair=|q6_tuned_pair=|q6_gfni_gate=|q6_gfni_pf4=|q6_gfni_packed=|mtp_pair_projection=|mtp_expert_width=|q6_tuned_triple=|gdn_borrow_z=|gdn_conv3_calls=|mtp_compact_reject=|reject_head_calls=|mtp_low_window=|mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|dual_gate_calls=|prefix_unroll=|prefix_scales=|prefix_fixed_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_shift_bytes=|gdn_shift_calls=|gdn_pair_rows=)' "$log"
+grep -E '^(mtp_busy_split=|mtp_expert_phases=|q8_bias=|q6_align_pair=|q6_early_pair=|q6_ahead_pair=|q6_scale_pair=|q6_tuned_pair=|q6_gfni_gate=|q6_gfni_group=|q6_gfni_pf4=|q6_gfni_packed=|mtp_pair_projection=|mtp_expert_width=|q6_tuned_triple=|gdn_borrow_z=|gdn_conv3_calls=|mtp_compact_reject=|reject_head_calls=|mtp_low_window=|mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|dual_gate_calls=|prefix_unroll=|prefix_scales=|prefix_fixed_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_shift_bytes=|gdn_shift_calls=|gdn_pair_rows=)' "$log"
