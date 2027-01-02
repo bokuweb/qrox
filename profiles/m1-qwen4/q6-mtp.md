@@ -6587,3 +6587,34 @@ cargo test --locked --release --bin qrox profile_live_convolution -- --ignored -
 QROX_FIRST_SHARD="$model" QROX_COMPARE_CONV_LONG=1 QROX_SCAN_COMMIT=1 \
   cargo test --locked --release --bin qrox profile_live_gdn -- --ignored --nocapture
 ```
+
+### MTPの上位128件を並列で絞り込む
+
+`QROX_MTP_TREE_TOPK=1` で確信度を使う下書き探索に限り、各区間の上位128件を
+二分木の各段で128件に絞る。2ビットの近似スコアが同じ場合は語彙IDの小さい順。
+比較対象は区間ごとの候補を最後にまとめて絞る既存処理。両方とも追加語彙を
+同時走査し、最後の128件を同じQ8で再採点する。
+
+M1 ProでQ6版の実際の出力重みから行を抜き出して合成クエリとした。
+各条件260件で順番を毎回反転し、先頭4件を除いたp50を3試行で集計。
+全件で順位と確信度が一致した。表は3試行の中央値（µs、既存→並列）。
+
+| Rayonスレッド | 履歴を追加 | 飛び飛びの語彙を追加 |
+|---:|---:|---:|
+|4|571→569|345→345|
+|8|811→848|468→465|
+|32|974→855|559→501|
+
+32スレッドはMacの物理コア数を超える。スレッド数間の比較からAMDの性能は推定できない。
+
+[AMD EPYC 9V74、4スレッドの公開測定](https://github.com/bokuweb/qrox/actions/runs/53239129505)
+では重みも合成した。履歴ありで685→675 µs、追加語彙ありで274→270 µs。
+各条件3回とも短縮したが差は約1.5%であり、既定はオフのまま。
+別の1試行で既存の `QROX_MTP_JOINT_SCAN=1` 単独の効果は追加語彙ありで381→284 µs。
+いずれも下書きの語彙探索のみで、c8aでの実モデル生成や採択率は測っていない。
+
+```sh
+# 実際の出力重みを使う場合は QROX_Q8_OUTPUT を指定
+QROX_COMPARE_TREE_TOPK=1 RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox \
+  -- --ignored --nocapture --test-threads=1 profile_history_window profile_sparse_window
+```
