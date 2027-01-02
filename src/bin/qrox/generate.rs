@@ -1484,6 +1484,7 @@ pub fn run(
     }
     let direct_flags = flags("QROX_MTP_DIRECT_GROUP", "0")?;
     let busy_flags = flags("QROX_MTP_BUSY_SPLIT", "0")?;
+    let flat_two_flags = flags("QROX_MTP_FLAT_TWO", "0")?;
     let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
@@ -1702,6 +1703,7 @@ pub fn run(
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
         let queue_local = queue_limits[round % queue_limits.len()];
+        let flat_two = live_split && flat_two_flags[round % flat_two_flags.len()];
         let down8 = live_split && down8_flags[round % down8_flags.len()];
         let direct_group = group_split == 4 && !stage_down && direct_flags[round % direct_flags.len()];
         let busy_split = live_split && !down8 && busy_flags[round % busy_flags.len()];
@@ -2204,6 +2206,7 @@ pub fn run(
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
             crate::moe::LIVE_BUSY_SPLIT.set(busy_split);
+            crate::moe::LIVE_FLAT_TWO.set(flat_two);
             crate::moe::LIVE_DOWN8.set(down8);
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
@@ -3056,6 +3059,7 @@ pub fn run(
                 total.routes += stats.routes;
                 total.groups += stats.groups;
                 total.singletons += stats.singletons;
+                total.flat_calls += stats.flat_calls;
                 for (count, n) in total.local_groups.iter_mut().zip(stats.local_groups) {
                     *count += n;
                 }
@@ -3092,6 +3096,7 @@ pub fn run(
                 total.routed_tail.as_secs_f64() * 1e3
             );
             println!("mtp_router_ms={:.2}", total.router_time.as_secs_f64() * 1e3);
+            println!("mtp_flat_two={flat_two} calls={}", total.flat_calls);
             println!("mtp_down8={down8}");
             for (i, w) in total.widths.iter().enumerate().filter(|(_, w)| w.calls > 0) {
                 println!("mtp_expert_width={} calls={} unique_bytes={} separate_bytes={} dispatch_ms={:.2}",

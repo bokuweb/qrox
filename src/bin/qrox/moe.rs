@@ -547,6 +547,7 @@ pub(super) struct LiveExpertProfile {
     pub routes: usize,
     pub groups: usize,
     pub singletons: usize,
+    pub flat_calls: usize,
     pub local_groups: [usize; 2],
     // Logical matrix bytes, not DRAM traffic. Index by live positions minus two.
     pub widths: [ExpertWidth; 5],
@@ -615,6 +616,7 @@ thread_local! {
     pub(super) static LIVE_DIRECT_ADD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_BUSY_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_FLAT_TWO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_QUEUE_LOCAL: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1196,13 +1198,30 @@ fn quarter_pair(
     stage_down: bool,
 ) {
     use rayon::prelude::*;
+    let h = pair_hidden(gate, up, q, wide, two[0]);
+    left.par_chunks_exact_mut(512)
+        .zip(right.par_chunks_exact_mut(512))
+        .zip(down.1.par_chunks_exact(down.1.len() / 4))
+        .for_each(|((a, b), w)| {
+            pair_down(down, w, &h, a, b, wide, two[1], stage_down);
+        });
+}
+
+#[cfg(feature = "runtime")]
+fn pair_hidden(
+    gate: &Matrix,
+    up: &Matrix,
+    q: &[[Input; 8]; 2],
+    wide: bool,
+    two: bool,
+) -> [[Input; 2]; 2] {
     // Keep each worker's two rows local. Each hidden half owns a complete
     // quantization block, and each down task writes both final slices.
     let hidden = |half: usize| {
         let project = |m: &Matrix| {
             let size = m.1.len() / 2;
             let mut y = [[0.; 256]; 2];
-            pair_rows(m, &m.1[half * size..(half + 1) * size], q, &mut y, wide, two[0]);
+            pair_rows(m, &m.1[half * size..(half + 1) * size], q, &mut y, wide, two);
             y
         };
         let (mut a, b) = rayon::join(|| project(gate), || project(up));
@@ -1212,31 +1231,90 @@ fn quarter_pair(
         })
     };
     let (l, r) = rayon::join(|| hidden(0), || hidden(1));
-    let h = [[l[0], r[0]], [l[1], r[1]]];
-    left.par_chunks_exact_mut(512)
-        .zip(right.par_chunks_exact_mut(512))
-        .zip(down.1.par_chunks_exact(down.1.len() / 4))
-        .for_each(|((a, b), w)| {
-            if down.0 == 14 && (two[1] || !stage_down) {
-                // Keep project_rows' kernel choice while avoiding the 4 KiB
-                // staging buffer and copy for each quarter of the pair.
-                assert!(if two[1] {
-                    paired_q6(w, &h, [a, b])
-                } else if Q6_CENTERED.get() >= 2 {
-                    centered_q6(w, &h, [a, b])
-                } else {
-                    q6::matvec_group_rows::<2, 512, 2>(
-                        w, &h, [a.try_into().unwrap(), b.try_into().unwrap()],
-                    )
-                });
-                return;
-            }
-            let mut y = [[0.; 512]; 2];
-            down.project_rows(w, &h, &mut y, wide);
-            a.copy_from_slice(&y[0]);
-            b.copy_from_slice(&y[1]);
-        });
+    [[l[0], r[0]], [l[1], r[1]]]
 }
+
+#[cfg(feature = "runtime")]
+fn pair_down(
+    down: &Matrix,
+    w: &[u8],
+    h: &[[Input; 2]; 2],
+    a: &mut [f32],
+    b: &mut [f32],
+    wide: bool,
+    two: bool,
+    stage_down: bool,
+) {
+    if down.0 == 14 && (two || !stage_down) {
+        // Keep project_rows' kernel choice while avoiding the 4 KiB
+        // staging buffer and copy for each quarter of the pair.
+        assert!(if two {
+            paired_q6(w, h, [a, b])
+        } else if Q6_CENTERED.get() >= 2 {
+            centered_q6(w, h, [a, b])
+        } else {
+            q6::matvec_group_rows::<2, 512, 2>(w, h, [a.try_into().unwrap(), b.try_into().unwrap()])
+        });
+        return;
+    }
+    let mut y = [[0.; 512]; 2];
+    down.project_rows(w, h, &mut y, wide);
+    a.copy_from_slice(&y[0]);
+    b.copy_from_slice(&y[1]);
+}
+
+// All two-position experts share a single down queue. Keep the quantized
+// hidden blocks alive until every quarter finishes. No reduction is split.
+#[cfg(feature = "runtime")]
+fn flat_two(
+    groups: Vec<ExpertGroup<'_>>,
+    experts: &[[Matrix; 3]],
+    inputs: &[[Input; 8]],
+    wide: bool,
+    two: [bool; 2],
+    stage_down: bool,
+) {
+    use rayon::prelude::*;
+    enum Hidden {
+        One([Input; 2]),
+        Both([[Input; 2]; 2]),
+    }
+    let hidden: Vec<_> = groups
+        .par_iter()
+        .map(|(g, _)| {
+            let weights = &experts[g[0].0];
+            if g.len() == 1 {
+                Hidden::One(split_hidden(&inputs[g[0].1 / 8], weights))
+            } else {
+                Hidden::Both(pair_hidden(
+                    &weights[0],
+                    &weights[1],
+                    inputs.try_into().unwrap(),
+                    wide,
+                    two[0],
+                ))
+            }
+        })
+        .collect();
+    let mut jobs = Vec::with_capacity(groups.len() * 4);
+    for ((g, dst), h) in groups.into_iter().zip(&hidden) {
+        let down = &experts[g[0].0][2];
+        let (first, rest) = dst.split_first_mut().unwrap();
+        let mut second = rest.as_flattened_mut().chunks_exact_mut(512);
+        for (w, a) in down
+            .1
+            .chunks_exact(down.1.len() / 4)
+            .zip(first.chunks_exact_mut(512))
+        {
+            jobs.push((down, w, h, a, second.next()));
+        }
+    }
+    jobs.into_par_iter().for_each(|(down, w, h, a, b)| match h {
+        Hidden::One(q) => down.apply_rows(w, q, a),
+        Hidden::Both(q) => pair_down(down, w, q, a, b.unwrap(), wide, two[1], stage_down),
+    });
+}
+
 #[cfg(feature = "runtime")]
 fn direct_down<const N: usize>(down: &Matrix, h: &[[Input; 2]], out: &mut [[f32; 2048]]) {
     use rayon::prelude::*;
@@ -1688,6 +1766,15 @@ fn dispatch_groups(
     let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
     let local = stack_pair && LIVE_LOCAL_PAIR.get();
     let queue_local = if split_live { LIVE_QUEUE_LOCAL.get() } else { 0 };
+    if split_live && inputs.len() == 2 && live_parts == 4 && LIVE_FLAT_TWO.get()
+        && groups.iter().all(|(g, _)| consecutive_inputs(g, inputs).is_some())
+    {
+        if let Some(mut stats) = LIVE_EXPERT_PROFILE.get() {
+            stats.flat_calls += 1;
+            LIVE_EXPERT_PROFILE.set(Some(stats));
+        }
+        return flat_two(groups, experts, inputs, wide, two, stage_down);
+    }
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
         // Check the executing worker, since a stolen job may have an empty
@@ -3491,6 +3578,50 @@ fn tail_split_preserves_pair_rows() {
                     assert!(chunk.as_flattened().iter().zip(expected.as_flattened())
                         .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
                 }
+            }
+        }
+    });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn flat_two_matches_quarters_and_rejects_reordered_slots() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    pool.install(|| {
+        let (q, q6) = fixture(14, 210, (14, 210), 17);
+        let (r, q5) = fixture(13, 176, (14, 210), 23);
+        let inputs = [q, r];
+        let weights = [q6, q5];
+        LIVE_GROUP_SPLIT.set(4);
+        LIVE_STACK_PAIR.set(true);
+        LIVE_EXPERT_PROFILE.set(Some(Default::default()));
+        for id in 0..2 {
+            for slots in [[2, 11], [11, 2], [2, 3]] {
+                let jobs = [(id, slots[0]), (id, slots[1]), (1 - id, 9), (id, 1)];
+                let run = |flat| {
+                    LIVE_FLAT_TWO.set(flat);
+                    let mut out = vec![[f32::NAN; 2048]; 4];
+                    let (pair, singles) = out.split_at_mut(2);
+                    let (a, b) = singles.split_at_mut(1);
+                    dispatch_groups(
+                        vec![(&jobs[..2], pair), (&jobs[2..3], a), (&jobs[3..], b)],
+                        &weights,
+                        &inputs,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                    out
+                };
+                let expected = run(false);
+                let actual = run(true);
+                assert!(actual
+                    .as_flattened()
+                    .iter()
+                    .zip(expected.as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                assert_eq!(LIVE_EXPERT_PROFILE.get().unwrap().flat_calls, id + 1);
             }
         }
     });
@@ -6704,4 +6835,80 @@ fn profile_live_router_tiles() {
         measure(&weights, [&inputs[0], &inputs[1], &inputs[3], &inputs[5]]);
         measure(&weights, [&inputs[0], &inputs[1], &inputs[2], &inputs[3], &inputs[5]]);
     });
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "stream mixed Q5/Q6 experts for two positions in release mode"]
+fn profile_flat_two() {
+    let (q, _) = fixture(14, 210, (14, 210), 42);
+    let mut r = q;
+    r.rotate_left(1);
+    let inputs = [q, r];
+    let weights: Vec<_> = (0..128)
+        .map(|i| {
+            let (kind, size) = if i % 5 < 2 { (13, 176) } else { (14, 210) };
+            fixture(kind, size, (14, 210), i).1
+        })
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    pool.broadcast(|_| {
+        LIVE_GROUP_SPLIT.set(4);
+        LIVE_STACK_PAIR.set(true);
+    });
+    for shared in [0, 4, 8] {
+        let mut jobs = Vec::new();
+        for i in 0..8 {
+            jobs.push((i, i));
+            if i < shared {
+                jobs.push((i, 8 + i));
+            }
+        }
+        for i in shared..8 {
+            jobs.push((i + 8, i + 8));
+        }
+        let mut times = [vec![], vec![]];
+        let mut out = [vec![[0.; 2048]; 16], vec![[0.; 2048]; 16]];
+        for round in 0..36 {
+            let base = (round % 8) * 16;
+            for mode in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                pool.install(|| {
+                    LIVE_FLAT_TWO.set(mode == 1);
+                    let (pairs, singles) = out[mode].split_at_mut(2 * shared);
+                    let (both, one) = jobs.split_at(2 * shared);
+                    let groups = both
+                        .chunks_exact(2)
+                        .zip(pairs.chunks_exact_mut(2))
+                        .chain(one.chunks_exact(1).zip(singles.chunks_exact_mut(1)))
+                        .collect();
+                    dispatch_groups(
+                        groups,
+                        &weights[base..base + 16],
+                        &inputs,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                });
+                if round >= 4 {
+                    times[mode].push(start.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            assert!(out[0]
+                .as_flattened()
+                .iter()
+                .zip(out[1].as_flattened())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+        let [nested, flat] = times.map(|mut v| {
+            v.sort_unstable_by(f64::total_cmp);
+            (v[15] + v[16]) / 2.
+        });
+        println!(
+            "threads={} shared={shared} nested_us={nested:.1} flat_us={flat:.1} speedup={:.3}",
+            pool.current_num_threads(),
+            nested / flat
+        );
+    }
 }
