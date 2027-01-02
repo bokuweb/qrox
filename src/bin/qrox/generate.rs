@@ -1438,10 +1438,15 @@ pub fn run(
     }
     use crate::shared::SharedRows;
     use crate::moe::LiveJoin;
-    let live_join = match (use_mtp, std::env::var("QROX_MTP_JOIN").as_deref()) {
-        (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("routed")) => LiveJoin::Routed,
-        (_, Ok("shared")) => LiveJoin::Shared,
-        (_, Ok("serial")) => LiveJoin::Serial,
+    let live_joins = match (use_mtp, std::env::var("QROX_MTP_JOIN")) {
+        (false, _) | (_, Err(std::env::VarError::NotPresent)) => vec![LiveJoin::Routed],
+        (_, Ok(value)) => value.split(',').map(|mode| match mode {
+            "routed" => Ok(LiveJoin::Routed),
+            "router_first" => Ok(LiveJoin::RouterFirst),
+            "shared" => Ok(LiveJoin::Shared),
+            "serial" => Ok(LiveJoin::Serial),
+            _ => Err(invalid()),
+        }).collect::<Result<Vec<_>, _>>()?,
         _ => return Err(invalid()),
     };
     let live_shared = match (use_mtp, std::env::var("QROX_MTP_SHARED_ROWS").as_deref()) {
@@ -1676,6 +1681,7 @@ pub fn run(
     ))]
     let rounds = threads.len();
     for (round, t) in threads.into_iter().enumerate() {
+        let live_join = live_joins[round % live_joins.len()];
         let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
         let trim_residual = trim_suffix || (use_mtp && residual_flags[round % residual_flags.len()]);
         let compact_pair = trim_residual && compact_flags[round % compact_flags.len()];
@@ -3021,6 +3027,7 @@ pub fn run(
                 }
                 total.shared_calls += stats.shared_calls;
                 total.shared += stats.shared;
+                total.router_time += stats.router_time;
                 total.join_wall += stats.join_wall;
                 total.shared_tail += stats.shared_tail;
                 total.routed_tail += stats.routed_tail;
@@ -3037,6 +3044,7 @@ pub fn run(
                 total.shared_tail.as_secs_f64() * 1e3,
                 total.routed_tail.as_secs_f64() * 1e3
             );
+            println!("mtp_router_ms={:.2}", total.router_time.as_secs_f64() * 1e3);
             println!("mtp_down8={down8}");
             for (i, w) in total.widths.iter().enumerate().filter(|(_, w)| w.calls > 0) {
                 println!("mtp_expert_width={} calls={} unique_bytes={} separate_bytes={} dispatch_ms={:.2}",

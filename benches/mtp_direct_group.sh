@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One warmup, ABBA BAAB. Only the routed Q6 down destination changes.
+# One warmup, ABBA BAAB. Compare the routed Q6 down destination or router scheduling.
 set -euo pipefail
 model=${1:?first Qwen4 UD-Q6_K GGUF shard}
 threads=${QROX_THREADS:-32}
@@ -13,7 +13,13 @@ export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55 QROX_MTP_DEE
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=32768 QROX_MTP_LIVE_RUN=1
 export QROX_DRAFT_TRACE=1
-export QROX_MTP_DIRECT_GROUP=0,0,1,1,0,1,0,0,1 QROX_PREDICT=64
+export QROX_PREDICT=64
+case ${QROX_COMPARE_ROUTER_FIRST:-0} in
+    0) export QROX_MTP_DIRECT_GROUP=0,0,1,1,0,1,0,0,1 ;;
+    1) export QROX_MTP_DIRECT_GROUP=0
+       export QROX_MTP_JOIN=routed,routed,router_first,router_first,routed,router_first,routed,routed,router_first ;;
+    *) exit 2 ;;
+esac
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 for p in story variable; do
@@ -23,7 +29,22 @@ for p in story variable; do
     bash benches/check_greedy.sh "$dir/log"
     [[ $(grep '^seq=0 ids=' "$dir/log" | sort -u | wc -l) -eq 1 ]]
     [[ $(grep -c '^seq=0 ids=' "$dir/log") -eq 9 ]]
-    [[ $(grep -c '^mtp_direct_group=false$' "$dir/log") -eq 5 ]]
-    [[ $(grep -c '^mtp_direct_rows=[1-9]' "$dir/log") -eq 4 ]]
+    if [[ ${QROX_COMPARE_ROUTER_FIRST:-0} == 1 ]]; then
+        awk '
+            /^mtp_join=/ {
+                ++n
+                mode=(n==3 || n==4 || n==6 || n==9) ? "RouterFirst" : "Routed"
+                if ($1 != "mtp_join=" mode || $2 !~ /^calls=[1-9][0-9]*$/) bad=1
+                if (n==1) calls=$2
+                if ($2 != calls) bad=1
+            }
+            /^mtp_router_ms=/ { if (++reports!=n || substr($1,15)+0<=0) bad=1 }
+            END { if (bad || n!=9 || reports!=9) exit 1 }
+        ' "$dir/log"
+        grep -E '^(mtp_join=|mtp_router_ms=|mtp_expert_split=)' "$dir/log"
+    else
+        [[ $(grep -c '^mtp_direct_group=false$' "$dir/log") -eq 5 ]]
+        [[ $(grep -c '^mtp_direct_rows=[1-9]' "$dir/log") -eq 4 ]]
+    fi
     grep -E '^(threads=|mtp_direct_|usage=decode |mtp_committed=|mtp_calls=)' "$dir/log"
 done

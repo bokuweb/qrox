@@ -521,6 +521,7 @@ fn prompt_buffer_reuses_across_workers_without_aliasing() {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LiveJoin {
     Routed,
+    RouterFirst,
     Shared,
     Serial,
 }
@@ -554,6 +555,7 @@ pub(super) struct LiveExpertProfile {
     pub dispatch: std::time::Duration,
     pub shared_calls: usize,
     pub shared: std::time::Duration,
+    pub router_time: std::time::Duration,
     pub join_wall: std::time::Duration,
     pub shared_tail: std::time::Duration,
     pub routed_tail: std::time::Duration,
@@ -2637,7 +2639,8 @@ impl Layer {
     pub fn grouped_live(&self, x: [&[f32; 2048]; 6], live: &[usize]) -> Vec<[f32; 2048]> {
         let short = LIVE_ROUTER.get();
         let tiled = LIVE_ROUTER_TILE.get();
-        let routed = || {
+        let route = || {
+            let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
             let selected = match live {
                 [a, b] if short => self.router.live(x, &[*a, *b], tiled),
                 [a, b, c] if short => self.router.live(x, &[*a, *b, *c], tiled),
@@ -2648,6 +2651,9 @@ impl Layer {
                     live.iter().map(|&i| top[i]).collect()
                 }
             };
+            (selected, start.map(|t| t.elapsed()))
+        };
+        let routed = |selected: Vec<[(usize, f32); 8]>| {
             let inputs: Vec<_> = live
                 .iter()
                 .map(|&i| std::array::from_fn(|j| quant(&x[i].as_chunks::<256>().0[j])))
@@ -2668,7 +2674,13 @@ impl Layer {
             let direct = LIVE_DIRECT_ADD.get();
             let fuse = LIVE_SHARED_ROWS.get();
             let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
-            let routed_job = || (routed(), start.map(|t| t.elapsed()));
+            // Let all workers finish the router before scheduling shared
+            // weights. Include that serial prefix in the wall clock.
+            let early = matches!(order, LiveJoin::RouterFirst).then(route);
+            let routed_job = || {
+                let (selected, router_time) = early.unwrap_or_else(route);
+                (routed(selected), start.map(|t| t.elapsed()), router_time)
+            };
             let shared_job = || {
                 let mut rows = [x[0]; 6];
                 for (row, &i) in rows.iter_mut().zip(live) {
@@ -2682,8 +2694,8 @@ impl Layer {
                 };
                 (out, begin, start.map(|t| t.elapsed()))
             };
-            let ((mut out, routed_end), (shared, begin, shared_end)) = match order {
-                LiveJoin::Routed => rayon::join(routed_job, shared_job),
+            let ((mut out, routed_end, router_time), (shared, begin, shared_end)) = match order {
+                LiveJoin::Routed | LiveJoin::RouterFirst => rayon::join(routed_job, shared_job),
                 LiveJoin::Shared => {
                     let (s, r) = rayon::join(shared_job, routed_job);
                     (r, s)
@@ -2697,6 +2709,7 @@ impl Layer {
                 let s = shared_end.unwrap();
                 stats.shared_calls += 1;
                 stats.shared += s - begin.unwrap();
+                stats.router_time += router_time.unwrap();
                 stats.join_wall += elapsed;
                 stats.shared_tail += s.saturating_sub(r);
                 stats.routed_tail += r.saturating_sub(s);
@@ -2728,7 +2741,7 @@ impl Layer {
             }
             return out;
         }
-        let (mut out, shared) = rayon::join(routed, || self.shared.project6(x));
+        let (mut out, shared) = rayon::join(|| routed(route().0), || self.shared.project6(x));
         for (dst, &i) in out.iter_mut().zip(live) {
             for (v, row) in dst.iter_mut().zip(&shared) {
                 *v += row[i];
@@ -6007,6 +6020,15 @@ fn partial_shared_rows_keep_lane_order() {
             LIVE_COLUMNS.set(true);
             layer.grouped_live(six, live)
         });
+        let early = pool.install(|| {
+            LIVE_COLUMNS.set(true);
+            LIVE_JOIN.set(LiveJoin::RouterFirst);
+            let out = layer.grouped_live(six, live);
+            LIVE_JOIN.set(LiveJoin::Routed);
+            out
+        });
+        assert!(early.as_flattened().iter().map(|x| x.to_bits())
+            .eq(columns.as_flattened().iter().map(|x| x.to_bits())));
         let direct = pool.install(|| {
             LIVE_COLUMNS.set(true);
             LIVE_DIRECT_ADD.set(true);
