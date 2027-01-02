@@ -6339,3 +6339,34 @@ A で保持する長さに戻す。両方式を1回ずつ暖機後、ABBA順で�
 各入力の全6回で標準版の64 IDと一致。story は1個多く採択しても
 生成時間を短縮できず、variable は採択数が同じでページフォルトの差が大きい。
 この変更は採用せず。AMD での測定結果は含まない。
+
+### AVX-512でFP32ルーターの2位置を同時に計算
+
+`QROX_LIVE_ROUTER=1 QROX_LIVE_ROUTER_TILE=1 QROX_ROUTER_PAIR=1` の組み合わせで
+2位置のFP32ルーターを4行ずつ計算する。ZMMの上下にそれぞれの位置の
+8レーンを入れ、重みを両方に複製する。乗算と加算を分け、各位置の加算順を
+維持する。AVX-512Fがなければ従来の2行処理。既定設定は変更しない。
+
+[EPYC 9V45、4スレッドの合成試験](https://github.com/bokuweb/qrox/actions/runs/53232702958)
+では40層すべてで上位8件のIDと確率を照合。逆順の2位置も別のテストで一致。
+40層合計、12回の中央値は次の通り。
+
+|通常 µs|従来の2行共有 µs|AVX-512 4行 µs|AVX-512 8行 µs|
+|---:|---:|---:|---:|
+|2146|1768|1634|1711|
+
+同じジョブで合成モデルの単独生成を通常と **8行版** で各4回比較。
+両入力で全試行の80 IDがqroxの逐次生成と一致。値は中央値。
+
+|下書き採択|通常 tok/s|8行 tok/s|通常の本体 ms|8行の本体 ms|
+|---|---:|---:|---:|---:|
+|33/45|17.460|16.859|3525|3658|
+|0/78|9.777|9.692|6272|6321|
+
+単体で短縮できても8行版の生成速度は低下した。4行版の合成生成試験は
+対象CPUが割り当てられず未測定。c8aでの実モデル性能は未確認。
+
+```sh
+RUSTFLAGS='-C target-cpu=native' cargo test --release --locked --bin qrox profile_live_router_tiles -- --ignored --nocapture
+QROX_ROUTER_PAIR=1 QROX_COMPARE_MTP_ROUTER=1 QROX_THREADS=4 bash benches/mtp_depth.sh "$model" "$prompt"
+```
