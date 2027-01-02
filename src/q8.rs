@@ -3078,14 +3078,14 @@ impl<const B: usize> Panel16<B> {
     pub fn score_prefix<const N: usize>(&self, x: &[[Single; N]; B], out: &mut [[f32; N]; 16]) {
         // Shared expert gate/up and down use 64 and 16 blocks respectively.
         if N == 2 && matches!(B, 16 | 64) {
-            self.score2_full(
-                x.as_flattened().as_chunks::<2>().0.try_into().unwrap(),
-                out.as_flattened_mut()
-                    .as_chunks_mut::<2>()
-                    .0
-                    .try_into()
-                    .unwrap(),
-            )
+            let pair = x.as_flattened().as_chunks::<2>().0.try_into().unwrap();
+            let rows = out.as_flattened_mut().as_chunks_mut::<2>().0.try_into().unwrap();
+            if B == 64 {
+                self.score2_full(pair, rows)
+            } else {
+                // Streaming 40 down matrices regressed with the 16-row kernel.
+                self.score2(pair, rows)
+            }
         } else if B == 128 && matches!(N, 3 | 4) {
             self.score_short::<N, true>(x, out)
         } else {
@@ -3797,8 +3797,10 @@ mod panel_reduce {
                             p.score2_impl::<false>(&x, y);
                         }
                     }
+                    1 if B == 16 => run!(score_prefix),
                     1 => run!(score2),
-                    2 => run!(score_prefix),
+                    2 if B == 64 => run!(score_prefix),
+                    2 => run!(score2_full),
                     _ => run!(score2_lane),
                 }
                 black_box(&actual);
