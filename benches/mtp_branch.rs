@@ -2,9 +2,9 @@
 //! QROX_MTP_SHADOW=1 QROX_MTP_SHADOW_BRANCH=1 run. No token IDs required.
 use std::io::{self, BufRead};
 
-type Path = [usize; 5];
+pub(crate) type Path = [usize; 5];
 
-fn parse(lines: impl Iterator<Item = String>) -> Vec<Path> {
+pub(crate) fn parse(lines: impl Iterator<Item = String>) -> Vec<Path> {
     let mut rows = Vec::new();
     for line in lines.filter_map(|s| s.strip_prefix("mtp_branch=").map(str::to_owned)) {
         let (meta, path) = line.split_once(" ranks=[").unwrap();
