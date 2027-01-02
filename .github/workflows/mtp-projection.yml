@@ -198,7 +198,9 @@ jobs:
             dir=$(mktemp -d)
             trap 'rm -rf "$dir"' EXIT
             if [[ "${{ inputs.live_router }}" == true ]]; then
+              RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox router_rows_preserve_top_eight
               cargo test --release --locked --bin qrox profile_live_router_tiles -- --ignored --nocapture
+              export QROX_ROUTER_PAIR=1
             fi
             if [[ "${{ inputs.live_router || inputs.flex || inputs.weak_history || inputs.cold_copy || inputs.compact_pair }}" == true ]]; then
               for shift in 0 1; do

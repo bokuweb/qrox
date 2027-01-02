@@ -3350,6 +3350,13 @@ fn router_rows_preserve_top_eight_and_probabilities() {
                     router.live(x.each_ref(), &[j, i], true),
                     [expected[j], expected[i]]
                 );
+                #[cfg(target_arch = "x86_64")]
+                if let Router::Full(w) = &router {
+                    let inputs = [&x[j], &x[i]];
+                    let pair = [expected[j], expected[i]];
+                    assert_eq!(route_pair::<4>(w, inputs), pair);
+                    assert_eq!(route_pair::<8>(w, inputs), pair);
+                }
                 for k in j + 1..6 {
                     assert_eq!(
                         router.live(x.each_ref(), &[i, j, k], false),
