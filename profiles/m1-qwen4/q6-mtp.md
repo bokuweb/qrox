@@ -6548,3 +6548,42 @@ p=profiles/m1-qwen4/variable
 QROX_THREADS=6 QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 QROX_Q8_TASKS=8 \
   QROX_DRAFT_HEAD_COLUMNS=1 bash benches/mtp_pack_long.sh "$model" "$p.ids" "$p-q6-greedy.ids"
 ```
+
+### 検証位置数ごとのGDN畳み込みと入力の転置
+
+M1 Pro、4スレッド。A は6列分のバッファを用意し、有効列だけ畳み込む。
+B は有効列だけ用意する。2・3列は既存の QROX_GDN_INPUT_PAIR、
+4・5列への拡張はテスト限定。通常ビルドの再利用バッファは3列のまま。
+
+合成射影を使い、入力準備・畳み込み・解放を計測。A/B順を毎回反転し、
+12回の暖機後100回の中央値を7プロセスで測定。表はその中央値（µs）。
+window は履歴をレジスタに保持して全位置を順に計算する設定。
+
+|位置|window off A→B|Bが速い回数|window on A→B|Bが速い回数|
+|---:|---:|---:|---:|---:|
+|2|69.6→61.1|7/7|66.1→57.5|7/7|
+|3|93.0→71.3|6/7|93.8→85.7|6/7|
+|4|117.3→120.9|3/7|106.4→109.5|5/7|
+|5|137.6→131.3|7/7|136.9→135.8|5/7|
+
+実モデル第1層の重みと合成入力で、射影・状態更新・確定も含めて比較。
+両側とも有効列だけ射影し、direct の B はゲートを元の列から読む。
+各プロセスで暖機5回後21回、5プロセスの中央値（µs）。他ビルドの負荷あり。
+有効列の出力、確定後の状態・履歴はビット単位で一致した。
+
+|direct|位置|確定位置数を循環 A→B|初回棄却 A→B|
+|---|---:|---:|---:|
+|false|4|4287→4437|4527→4171|
+|false|5|3623→3871|4803→5814|
+|true|4|3982→4560|4801→4221|
+|true|5|5862→6026|4526→5415|
+
+4・5列で層全体の改善が安定しないため、生成経路には追加しない。
+この測定からAMDの生成速度や標準版との倍率は算出できない。
+
+```sh
+cargo test --locked --release --bin qrox profile_live_convolution -- --ignored --nocapture
+# 初回棄却の測定は QROX_SCAN_REJECT=1 を追加
+QROX_FIRST_SHARD="$model" QROX_COMPARE_CONV_LONG=1 QROX_SCAN_COMMIT=1 \
+  cargo test --locked --release --bin qrox profile_live_gdn -- --ignored --nocapture
+```

@@ -16,14 +16,18 @@ use std::{
 #[cfg(feature = "runtime")]
 pub(crate) mod memo;
 
+// Only benchmarks exercise four/five live convolution columns.
+#[cfg(feature = "runtime")]
+const CONV_CAP: usize = if cfg!(test) { 5 } else { 3 };
+
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static REUSE_CONV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static CONV_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Only the caller owns these rows. Take before spawning channel work and
     // return after all heads finish. Neither the journal nor history borrows them.
-    static CONV_ROWS: [std::cell::Cell<Vec<f32>>; 3] =
-        const { [const { std::cell::Cell::new(Vec::new()) }; 3] };
+    static CONV_ROWS: [std::cell::Cell<Vec<f32>>; CONV_CAP] =
+        const { [const { std::cell::Cell::new(Vec::new()) }; CONV_CAP] };
     pub(super) static JOIN_BA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BA_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -361,7 +365,7 @@ impl Layer {
         rows: &[[f32; 6]],
     ) -> [Input; 6] {
         use rayon::prelude::*;
-        assert!(matches!(N, 2 | 3));
+        assert!((2..=CONV_CAP).contains(&N));
         // The journal retains all projected rows for rollback. Only transpose
         // the live columns, with one worker owning each channel history.
         let (qkv, gates) = rows.split_at(8192);
@@ -428,7 +432,7 @@ impl Layer {
                 }
             }
         };
-        let [a, b, c, ..] = &mut inputs;
+        let [a, b, c, d, e, _] = &mut inputs;
         let lanes = (
             h.past.par_chunks_mut(D),
             a.qkv.par_chunks_mut(D),
@@ -439,13 +443,26 @@ impl Layer {
             lanes.enumerate().for_each(|(i, (hist, a, b))| {
                 apply(i, hist, &mut [a, b]);
             });
-        } else {
+        } else if N == 3 {
             lanes
                 .zip(c.qkv.par_chunks_mut(D))
                 .enumerate()
                 .for_each(|(i, ((hist, a, b), c))| {
                     apply(i, hist, &mut [a, b, c]);
                 });
+        } else {
+            let lanes = (lanes, c.qkv.par_chunks_mut(D), d.qkv.par_chunks_mut(D))
+                .into_par_iter();
+            if N == 4 {
+                lanes.enumerate().for_each(|(i, ((hist, a, b), c, d))| {
+                    apply(i, hist, &mut [a, b, c, d]);
+                });
+            } else {
+                lanes.zip_eq(e.qkv.par_chunks_mut(D)).enumerate()
+                    .for_each(|(i, (((hist, a, b), c, d), e))| {
+                        apply(i, hist, &mut [a, b, c, d, e]);
+                    });
+            }
         }
         inputs
     }
@@ -458,12 +475,14 @@ impl Layer {
         steps: usize,
     ) -> [Input; 6] {
         use rayon::prelude::*;
-        if INPUT_PAIR.get() {
-            match steps {
-                2 => return self.input_short::<2>(h, bas, qkvzs),
-                3 => return self.input_short::<3>(h, bas, qkvzs),
-                _ => {}
-            }
+        match steps {
+            2 if INPUT_PAIR.get() => return self.input_short::<2>(h, bas, qkvzs),
+            3 if INPUT_PAIR.get() => return self.input_short::<3>(h, bas, qkvzs),
+            #[cfg(test)]
+            4 if INPUT_LONG.get() => return self.input_short::<4>(h, bas, qkvzs),
+            #[cfg(test)]
+            5 if INPUT_LONG.get() => return self.input_short::<5>(h, bas, qkvzs),
+            _ => {}
         }
         let window = WINDOW6.get();
         let mut inputs = self.unpack6(bas, qkvzs, window);
@@ -603,6 +622,8 @@ thread_local! {
     pub static REUSE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static BORROW_Z: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static BORROW_Z_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    #[cfg(test)]
+    static INPUT_LONG: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static INPUT_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static WINDOW6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static QUAD_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2230,8 +2251,13 @@ impl Layer {
             let start = (matches!(steps, 2 | 3) && PAIR_PROFILE.get().is_some()).then(Instant::now);
             // Only the short input path accepts QKV without Z. Borrow the
             // strided gates until the state workers finish, before journaling.
-            let (rows, gates) = if first_direct && matches!(steps, 2 | 3)
-                && INPUT_PAIR.get() && BORROW_Z.get()
+            let short = match steps {
+                2 | 3 => INPUT_PAIR.get(),
+                #[cfg(test)]
+                4 | 5 => INPUT_LONG.get(),
+                _ => false,
+            };
+            let (rows, gates) = if first_direct && short && BORROW_Z.get()
             {
                 BORROW_Z_CALLS.set(BORROW_Z_CALLS.get() + 1);
                 let (rows, z) = qkvzs.split_at(8192);
@@ -2261,7 +2287,7 @@ impl Layer {
                 packed
             };
 
-            if matches!(steps, 2 | 3) && INPUT_PAIR.get() && REUSE_CONV.get() {
+            if short && REUSE_CONV.get() {
                 CONV_ROWS.with(|pool| {
                     for (slot, input) in pool.iter().zip(inputs).take(steps) {
                         slot.set(input.qkv);
@@ -2547,6 +2573,46 @@ fn synthetic_layer() -> Layer {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+#[ignore = "compare live convolution widths on synthetic projected rows"]
+fn profile_live_convolution() {
+    let layer = synthetic_layer();
+    let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(t)[i]));
+    let raw: Vec<_> = (0..36).flat_map(sample).collect();
+    let projected = raw.as_chunks::<6>().0;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    pool.install(|| {
+        for window in [false, true] {
+            WINDOW6.set(window);
+            for steps in 2..=5 {
+                let mut histories: [History; 2] = Default::default();
+                let mut times: [Vec<u128>; 2] = Default::default();
+                for round in 0..112 {
+                    for m in [round % 2, 1 - round % 2] {
+                        INPUT_PAIR.set(m == 1);
+                        INPUT_LONG.set(m == 1);
+                        let now = Instant::now();
+                        let inputs = layer.temporal_inputs(
+                            &mut histories[m], &bas, black_box(projected), steps,
+                        );
+                        drop(black_box(inputs));
+                        if round >= 12 {
+                            times[m].push(now.elapsed().as_nanos());
+                        }
+                    }
+                    assert_eq!(histories[0].past, histories[1].past);
+                }
+                let [full, live] = times.map(|mut t| {
+                    t.sort_unstable();
+                    t[t.len() / 2]
+                });
+                eprintln!("conv window={window} steps={steps} full_ns={full} live_ns={live}");
+            }
+        }
+    });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 fn fused_convolution_and_packing_match_each_step() {
     let layer = synthetic_layer();
     let mut serial = Cache::default();
@@ -2584,7 +2650,9 @@ fn fused_convolution_and_packing_match_each_step() {
             // checkpoint as the full scan and no writes to the suffix.
             let window = WINDOW6.get();
             let use_pair = INPUT_PAIR.get();
-            for width in [2, 3] {
+            let use_long = INPUT_LONG.get();
+            for width in 2..=5 {
+                INPUT_LONG.set(false);
                 INPUT_PAIR.set(false);
                 WINDOW6.set(false);
                 let mut full_history = before.history.clone();
@@ -2594,6 +2662,7 @@ fn fused_convolution_and_packing_match_each_step() {
                     row[width..].fill(f32::NAN);
                 }
                 INPUT_PAIR.set(true);
+                INPUT_LONG.set(true);
                 for fused in [false, true] {
                     WINDOW6.set(fused);
                     let mut pair_history = before.history.clone();
@@ -2604,7 +2673,7 @@ fn fused_convolution_and_packing_match_each_step() {
                     // A reused row contains a previous layer's activations. Poison
                     // every lane to catch a partial overwrite in either window mode.
                     let prior = REUSE_CONV.replace(true);
-                    let mut buffers = [std::ptr::null(); 3];
+                    let mut buffers = [std::ptr::null(); 5];
                     CONV_ROWS.with(|pool| {
                         for i in 0..width {
                             let row = vec![f32::NAN; 8192];
@@ -2644,6 +2713,7 @@ fn fused_convolution_and_packing_match_each_step() {
             }
             WINDOW6.set(window);
             INPUT_PAIR.set(use_pair);
+            INPUT_LONG.set(use_long);
             // Exercise both cold and carried checkpoints. Compare every
             // state bit and every packed block, including the unused suffix.
             #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
@@ -4740,7 +4810,8 @@ fn profile_live_gdn() {
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
     let join_ba = std::env::var_os("QROX_COMPARE_JOIN_BA").is_some();
-    let long = std::env::var_os("QROX_COMPARE_PACK_LONG").is_some();
+    let conv = std::env::var_os("QROX_COMPARE_CONV_LONG").is_some();
+    let long = conv || std::env::var_os("QROX_COMPARE_PACK_LONG").is_some();
     assert!(!long || !join_ba);
     let prefix = long || join_ba || std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
@@ -4770,7 +4841,10 @@ fn profile_prefixes(model: &Layer) {
                     JOIN_BA.set(join_ba && m == 1);
                     BA_JOINS.set(0);
                     crate::parallel::PACK_LONG_CALLS.set([0; 2]);
-                    crate::parallel::PACK_LONG.set(long && m == 1);
+                    INPUT_LONG.set(conv && m == 1);
+                    BORROW_Z.set(conv);
+                    BORROW_Z_CALLS.set(0);
+                    crate::parallel::PACK_LONG.set(long && !conv && m == 1);
                     crate::parallel::GDN_PREFIX.set(prefix && (long || join_ba || m == 1));
                     if prefix {
                         assert_eq!(model.direct_prefix(live), long || join_ba || m == 1);
@@ -4784,7 +4858,9 @@ fn profile_prefixes(model: &Layer) {
                         model.mapped6(c, &x, None, if full_width { 6 } else { live })
                     };
                     let elapsed = now.elapsed();
-                    if long {
+                    if conv {
+                        assert_eq!(BORROW_Z_CALLS.get(), if direct { m } else { 0 });
+                    } else if long {
                         let counts = crate::parallel::PACK_LONG_CALLS.get();
                         assert_eq!(counts[live - 4], 2 * m);
                     }
