@@ -105,6 +105,9 @@ jobs:
           if [[ "${{ inputs.kernel_only }}" == true ]]; then
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
             ./q6-tests --exact q6::blocks4_matches_single
+            if grep -qw gfni /proc/cpuinfo && grep -qw f16c /proc/cpuinfo; then
+              QROX_PAIR_ABBA=1 QROX_PAIR_PACKED_G2=1 ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
+            fi
             ./q6-tests --exact q6::profile_q6_stream --ignored --nocapture --test-threads=1
             exit 0
           fi
