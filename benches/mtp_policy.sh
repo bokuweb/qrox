@@ -9,7 +9,13 @@ export QROX_PREDICT=$(awk '{n+=NF} END {print n+0}' "$QROX_EXPECT_IDS")
 ((QROX_PREDICT >= 2))
 a=${4:-0,95,80}
 b=${5:-0,95,55}
-if [[ ${QROX_COMPARE_HEAD_LANES:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_STACK_PAIR:-0} == 1 ]]; then
+    [[ ${QROX_COMPARE_HEAD_LANES:-0} == 0 && ${QROX_COMPARE_PAIR_PRICE:-0} == 0 ]] || exit 2
+    b=$a
+    export QROX_MTP_STACK_PAIR=0,1,1,0 QROX_PROFILE_MTP_EXPERTS=1
+    export QROX_MTP_FLAT_TWO=0 QROX_MTP_QUEUE_LOCAL=0 QROX_MTP_SPLIT_TAIL=0
+    export QROX_MTP_DIRECT_GROUP=0 QROX_MTP_Q6_TWO=off QROX_MTP_STAGE_DOWN=0
+elif [[ ${QROX_COMPARE_HEAD_LANES:-0} == 1 ]]; then
     [[ ${QROX_COMPARE_PAIR_PRICE:-0} == 0 ]] || exit 2
     b=$a
     export QROX_HEAD16=1 QROX_HEAD_LANES=1 QROX_HEAD_PANEL6=0 QROX_DRAFT_HEAD2=1
@@ -78,6 +84,20 @@ export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+if [[ ${QROX_COMPARE_STACK_PAIR:-0} == 1 ]]; then
+    awk '
+        /^seq=0 ids=/ { if (++n != settings+1) bad=1 }
+        /^mtp_pair_projection=q6_down / {
+            if (++samples != n || $3 !~ /^paired_bytes=[1-9][0-9]*$/) bad=1
+        }
+        /^mtp_stack_pair=/ {
+            if (++settings != n || samples != n ||
+                $0 != "mtp_stack_pair=" ((n==2 || n==3) ? "true" : "false")) bad=1
+        }
+        END { exit bad || n != 4 || samples != 4 || settings != 4 }
+    ' "$work/run" || { echo "missing shared experts or wrong stack order" >&2; exit 1; }
+    grep -E '^(mtp_stack_pair=|mtp_expert_width=2 |mtp_pair_projection=)' "$work/run"
+fi
 if [[ ${QROX_COMPARE_HEAD_LANES:-0} == 1 ]]; then
     awk '
         /^head_lanes_pair=/ {

@@ -1530,7 +1530,9 @@ pub fn run(
     let flat_two_flags = flags("QROX_MTP_FLAT_TWO", "0")?;
     let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
-    let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
+    let stack_pairs = flags("QROX_MTP_STACK_PAIR", "0")?;
+    // Options requiring stack storage must be safe on every round.
+    let stack_pair = group_split == 4 && stack_pairs.iter().all(|&v| v);
     let stage_down = flags("QROX_MTP_STAGE_DOWN", "0")? == [true];
     let queue_limits = std::env::var("QROX_MTP_QUEUE_LOCAL")
         .unwrap_or_else(|_| "0".into())
@@ -1762,6 +1764,7 @@ pub fn run(
         let compact_pair = trim_residual && compact_flags[round % compact_flags.len()];
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
+        let stack_pair = group_split == 4 && stack_pairs[round % stack_pairs.len()];
         let queue_local = queue_limits[round % queue_limits.len()];
         let flat_two = live_split && flat_two_flags[round % flat_two_flags.len()];
         let down8 = live_split && down8_flags[round % down8_flags.len()];
