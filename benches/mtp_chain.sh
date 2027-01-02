@@ -86,7 +86,7 @@ if [[ $floor == 1 ]]; then
 fi
 if [[ $other != 0 ]]; then
     bash benches/check_greedy.sh "$log"
-    awk -f benches/mtp_outcomes.awk "$log"
+    awk -v by_width="${QROX_PROFILE_MTP_WIDTH:-0}" -f benches/mtp_outcomes.awk "$log"
     awk -f benches/mtp_threads.awk "$log"
     exit 0
 fi
@@ -168,5 +168,5 @@ END {
     }
 }' "$log"
 if [[ $q5 != 0 ]]; then awk -f benches/mtp_q5.awk "$log"; fi
-awk -f benches/mtp_outcomes.awk "$log"
+awk -v by_width="${QROX_PROFILE_MTP_WIDTH:-0}" -f benches/mtp_outcomes.awk "$log"
 bash benches/check_greedy.sh "$log"
