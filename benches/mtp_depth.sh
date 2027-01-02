@@ -291,7 +291,11 @@ rows && /^mtp_committed=/ {
 router == 1 && /^live_router_tile=/ {
     if ($0 != "live_router_tile=" (tiled[++tcnt] ? "true" : "false")) bad = 1
 }
-router == 1 && /^router_rows=/ { if ($3 != "router_bf16_layers=0") bad = 1 }
+router == 1 && /^router_rows=/ {
+    if ($3 != "router_bf16_layers=0") bad = 1
+    if (ENVIRON["QROX_ROUTER_PAIR"] == "1" && $4 != "router_pair=true") bad = 1
+    router_reports++
+}
 router == 1 && /^live_mix=/ { if ($2 != "live_router=true") bad = 1; rc++ }
 router > 1 && /^live_mix=/ {
     if ($2 != "live_router=" (modes[++rc] ? "true" : "false")) bad = 1
@@ -439,7 +443,7 @@ END {
     if (reuse && hits != 4) exit 1
     if (queue && (policies != 9 || dispatches != 8)) exit 1
     if (rows && (prefixes != 8 || expansions != 8 || reduced != 4)) exit 1
-    if (router == 1 && tcnt != 9) exit 1
+    if (router == 1 && (tcnt != 9 || router_reports != 9)) exit 1
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
     if (compact && (compact_runs != 4 || paired != 8)) exit 1
@@ -451,4 +455,4 @@ END {
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(gdn_pair_rows=|gdn_fixed_two=|gdn_conv_calls=|decode_live=|mtp_compact_blocks=|mtp_expert_guard_cuts=|mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mtp_expert_phases=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(live_router_tile=|router_rows=|mtp_router_ms=|gdn_pair_rows=|gdn_fixed_two=|gdn_conv_calls=|decode_live=|mtp_compact_blocks=|mtp_expert_guard_cuts=|mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mtp_expert_phases=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
