@@ -288,10 +288,10 @@ END {
     }
     exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && (gate!=9 || dual!=9*ENVIRON["QROX_DUAL_GATE"])) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "profile counters or run order differ" >&2
-    grep -E '^(q6_align_pair=|q6_early_pair=|q6_tuned_pair=|q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
+    grep -E '^(q6_gfni_pf4=|q6_gfni_packed=|q6_align_pair=|q6_early_pair=|q6_tuned_pair=|q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
     exit 1
 }
 if [[ ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$log"
 fi
-grep -E '^(mtp_busy_split=|mtp_expert_phases=|q8_bias=|q6_align_pair=|q6_early_pair=|q6_ahead_pair=|q6_scale_pair=|q6_tuned_pair=|q6_gfni_gate=|q6_gfni_packed=|mtp_pair_projection=|mtp_expert_width=|q6_tuned_triple=|gdn_borrow_z=|gdn_conv3_calls=|mtp_compact_reject=|reject_head_calls=|mtp_low_window=|mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|dual_gate_calls=|prefix_unroll=|prefix_scales=|prefix_fixed_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_shift_bytes=|gdn_shift_calls=|gdn_pair_rows=)' "$log"
+grep -E '^(mtp_busy_split=|mtp_expert_phases=|q8_bias=|q6_align_pair=|q6_early_pair=|q6_ahead_pair=|q6_scale_pair=|q6_tuned_pair=|q6_gfni_gate=|q6_gfni_pf4=|q6_gfni_packed=|mtp_pair_projection=|mtp_expert_width=|q6_tuned_triple=|gdn_borrow_z=|gdn_conv3_calls=|mtp_compact_reject=|reject_head_calls=|mtp_low_window=|mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|dual_gate_calls=|prefix_unroll=|prefix_scales=|prefix_fixed_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_shift_bytes=|gdn_shift_calls=|gdn_pair_rows=)' "$log"
