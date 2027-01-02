@@ -196,6 +196,8 @@ thread_local! {
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static GROUP_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static PROFILE_REJECT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static REJECT_ORDER: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static COMPACT_REJECT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
@@ -2686,6 +2688,63 @@ pub fn reject_prefix_with_candidates<const N: usize>(
     if !w.len().is_multiple_of(width) {
         return Err(ErrorKind::InvalidInput.into());
     }
+    if PROFILE_REJECT.get() {
+        return compare_reject(w, x, draft, candidates);
+    }
+    scan_reject(w, x, draft, candidates)
+}
+
+// Replay the actual proposals on the same worker pool. No oracle hints are
+// given to either scan. Keep timings separate from ordinary generation.
+fn compare_reject<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    draft: &[u64],
+    candidates: &[usize],
+) -> std::io::Result<([u64; N], usize)> {
+    let turn = REJECT_ORDER.get() % 6;
+    REJECT_ORDER.set(turn + 1);
+    let order = [[0,1,2], [2,1,0], [1,2,0], [0,2,1], [2,0,1], [1,0,2]][turn];
+    let mut results = [([0; N], 0); 3];
+    let mut us = [0; 3];
+    let original = COMPACT_REJECT.get();
+    for mode in order {
+        let start = std::time::Instant::now();
+        results[mode] = if mode == 0 {
+            let ids = if N == 6 { greedy::<N>(w, x)? } else { trimmed_greedy::<N>(w, x)? };
+            (ids, 0)
+        } else {
+            COMPACT_REJECT.set(mode == 2);
+            let result = scan_reject(w, x, draft, candidates);
+            COMPACT_REJECT.set(original);
+            result?
+        };
+        us[mode] = start.elapsed().as_micros();
+    }
+    let keep = draft.iter().zip(results[0].0).position(|(&a,b)| a != b)
+        .map_or(N, |i| i + 1);
+    let possible = (N - keep) * (w.len() / (x.len() / N));
+    for (ids, skipped) in &results[1..] {
+        if ids[..keep] != results[0].0[..keep] || ids[keep..].iter().any(|&id| id != 0)
+            || *skipped > possible
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    eprintln!(
+        "reject_profile width={N} keep={keep} hints={} possible={possible} skipped={} compact_skipped={} full_us={} reject_us={} compact_us={} order={turn}",
+        candidates.len(), results[1].1, results[2].1, us[0], us[1], us[2],
+    );
+    Ok(results[1 + usize::from(original)])
+}
+
+fn scan_reject<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    draft: &[u64],
+    candidates: &[usize],
+) -> std::io::Result<([u64; N], usize)> {
+    let width = x.len() / N;
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),
         all(
@@ -2846,6 +2905,31 @@ fn reject_tiles<const N: usize>(
         ids[kept..].fill(0);
     }
     Ok((ids, skipped.into_inner()))
+}
+
+#[test]
+fn profile_reject_preserves_selected_path_and_restores_mode() {
+    let block = |v| Block { scale: 0x3c00u16.to_le_bytes(), values: [v; 32] };
+    let mut w = vec![block(0); 259 * 64];
+    w[3 * 64..4 * 64].fill(block(3));
+    let x = [block(1); 4 * 64];
+    let old = COMPACT_REJECT.get();
+    let profile = PROFILE_REJECT.replace(true);
+    let order = REJECT_ORDER.replace(0);
+    for compact in [true, false] {
+        COMPACT_REJECT.set(compact);
+        for draft in [[3, 3, 3], [1, 3, 3], [3, 1, 3], [3, 3, 1]] {
+            let reference = scan_reject::<4>(&w, &x, &draft, &[]).unwrap();
+            let actual = reject_prefix::<4>(&w, &x, &draft).unwrap();
+            assert_eq!(reference, actual);
+            assert_eq!(COMPACT_REJECT.get(), compact);
+        }
+        assert!(reject_prefix::<4>(&w, &x, &[999; 3]).is_err());
+        assert_eq!(COMPACT_REJECT.get(), compact);
+    }
+    REJECT_ORDER.set(order);
+    PROFILE_REJECT.set(profile);
+    COMPACT_REJECT.set(old);
 }
 
 #[test]

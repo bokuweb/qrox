@@ -1285,6 +1285,7 @@ pub fn run(
     )?;
     let probe_head = flags("QROX_MTP_PROBE_HEAD", "0")?;
     let flash_probe = flags("QROX_DFLASH_PROBE_HEAD", "0")?;
+    let profile_reject = flags("QROX_PROFILE_REJECT", "0")?;
     let compact_reject = flags("QROX_MTP_COMPACT_REJECT", "0")?;
     if compact_reject.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
@@ -2283,6 +2284,7 @@ pub fn run(
             gdn::REG_ROWS.set(reg);
             crate::parallel::SINGLE_PAIRS.set(pairs8);
             crate::parallel::GROUP_SCALES.set(group_scales);
+            crate::parallel::PROFILE_REJECT.set(profile_reject[round % profile_reject.len()]);
             crate::parallel::COMPACT_REJECT.set(compact_reject[round % compact_reject.len()]);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
