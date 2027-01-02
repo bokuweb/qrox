@@ -213,6 +213,58 @@ fn route_tile<const R: usize, const N: usize>(
     tile::<R, N, _>(w, x, |v| v)
 }
 
+// Route two live positions through the same FP32 weights. Each half of
+// the vector keeps the eight independent partial sums of route().
+#[cfg(all(feature = "runtime", target_arch = "x86_64"))]
+fn route_pair<const R: usize>(w: &[f32], x: [&[f32; 2048]; 2]) -> [[(usize, f32); 8]; 2] {
+    use rayon::prelude::*;
+    assert_eq!(w.len(), 256 * 2048);
+    assert!(matches!(R, 4 | 8));
+    if !std::is_x86_feature_detected!("avx512f") {
+        return route_tile::<2, 2>(w, x);
+    }
+    let mut scores = [[0.; 2]; 256];
+    scores
+        .par_chunks_exact_mut(R)
+        .zip(w.par_chunks_exact(R * 2048))
+        .for_each(|(out, weights)| {
+            let rows = weights.as_chunks::<2048>().0.try_into().unwrap();
+            // SAFETY: AVX-512F checked above. Array types bound every load.
+            out.copy_from_slice(&unsafe { pair_logits::<R>(rows, x) });
+        });
+    std::array::from_fn(|i| select(std::array::from_fn(|j| scores[j][i])))
+}
+
+#[cfg(all(feature = "runtime", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn pair_logits<const R: usize>(
+    rows: &[[f32; 2048]; R],
+    x: [&[f32; 2048]; 2],
+) -> [[f32; 2]; R] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm512_setzero_ps(); R];
+    for k in (0..2048).step_by(8) {
+        // SAFETY: the last eight-float read spans 2040..2048.
+        let load = |v: &[f32; 2048]| unsafe { _mm256_loadu_ps(v.as_ptr().add(k)) };
+        let inputs = _mm512_insertf64x4::<1>(
+            _mm512_castpd256_pd512(_mm256_castps_pd(load(x[0]))),
+            _mm256_castps_pd(load(x[1])),
+        );
+        for r in 0..R {
+            let w = _mm512_broadcast_f64x4(_mm256_castps_pd(load(&rows[r])));
+            // Do not contract to FMA. The scalar reference rounds twice.
+            let product = _mm512_mul_ps(_mm512_castpd_ps(w), _mm512_castpd_ps(inputs));
+            acc[r] = _mm512_add_ps(acc[r], product);
+        }
+    }
+    acc.map(|v| {
+        let mut lanes = [0f32; 16];
+        // SAFETY: lanes holds a full unaligned vector.
+        unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), v) };
+        [lanes[..8].iter().sum(), lanes[8..].iter().sum()]
+    })
+}
+
 enum Router {
     Full(Vec<f32>),
     #[cfg(feature = "runtime")]
@@ -2746,6 +2798,11 @@ impl Layer {
         let route = || {
             let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
             let selected = match live {
+                #[cfg(target_arch = "x86_64")]
+                [a, b] if short && tiled && self.paired_router => match &self.router {
+                    Router::Full(w) => route_pair::<8>(w, [x[*a], x[*b]]).to_vec(),
+                    Router::Compact(_) => self.router.live(x, &[*a, *b], tiled),
+                },
                 [a, b] if short => self.router.live(x, &[*a, *b], tiled),
                 [a, b, c] if short => self.router.live(x, &[*a, *b, *c], tiled),
                 [a, b, c, d] if short => self.router.live(x, &[*a, *b, *c, *d], tiled),
@@ -6804,8 +6861,17 @@ fn profile_live_router_tiles() {
         .map(|i| (i as u32).wrapping_mul(2654435761) as i32 as f32 * 1e-10)
         .collect();
     let inputs: [[f32; 2048]; 6] = std::array::from_fn(crate::gdn::sample);
+    type Path<const N: usize> = fn(&[f32], [&[f32; 2048]; N]) -> [[(usize, f32); 8]; N];
     fn measure<const N: usize>(weights: &[f32], x: [&[f32; 2048]; N]) {
         let paths = [route_rows::<N>, route_tile::<1, N>, route_tile::<2, N>, route_tile::<4, N>];
+        compare(weights, x, paths, "rows_tile1_tile2_tile4");
+    }
+    fn compare<const N: usize>(
+        weights: &[f32],
+        x: [&[f32; 2048]; N],
+        paths: [Path<N>; 4],
+        label: &str,
+    ) {
         let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for w in weights.chunks_exact(256 * 2048) {
             let expected = route_rows(w, x);
@@ -6827,9 +6893,15 @@ fn profile_live_router_tiles() {
             t.sort_unstable();
             (t[5] + t[6]) / 2
         });
-        println!("live_router n={N} rows_tile1_tile2_tile4_us={medians:?}");
+        println!("live_router n={N} {label}_us={medians:?}");
     }
     rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx512f") {
+            let x = [&inputs[0], &inputs[3]];
+            let paths = [route_rows::<2>, route_tile::<2, 2>, route_pair::<4>, route_pair::<8>];
+            compare(&weights, x, paths, "rows_tile2_pair4_pair8");
+        }
         measure(&weights, [&inputs[0], &inputs[3]]);
         measure(&weights, [&inputs[0], &inputs[3], &inputs[5]]);
         measure(&weights, [&inputs[0], &inputs[1], &inputs[3], &inputs[5]]);
