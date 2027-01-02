@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare two first,extend,keep policies in one loaded model.
-# QROX_COMPARE_CAP=2..5 or run keeps policy A and varies only the draft cap.
+# QROX_COMPARE_CAP=2..5, run or probe keeps policy A and varies only the draft cap.
 set -euo pipefail
 umask 077
 model=${1:?first GGUF shard}
@@ -12,9 +12,12 @@ a=${4:-0,95,80}
 b=${5:-0,95,55}
 if [[ -n ${QROX_COMPARE_CAP:-} ]]; then
     [[ ${QROX_POLICY_CAP:-5} =~ ^[2-5]$ && ${QROX_COMPARE_PAIR_TUNE:-0} == 0 ]] || exit 2
-    if [[ $QROX_COMPARE_CAP == run ]]; then
+    if [[ $QROX_COMPARE_CAP == run || $QROX_COMPARE_CAP == probe ]]; then
         (( ${QROX_POLICY_CAP:-5} >= 3 )) || exit 2
         export QROX_MTP_RUN_CAP=0,1,0,1,1,0
+        if [[ $QROX_COMPARE_CAP == probe ]]; then
+            export QROX_MTP_PROBE_PCT=0,98,0,98,98,0
+        fi
     else
         [[ $QROX_COMPARE_CAP =~ ^[2-5]$ ]] || exit 2
         export QROX_MTP_RUN_CAP=0
@@ -105,7 +108,7 @@ fi
 if [[ -n ${QROX_COMPARE_CAP:-} ]]; then
     x=$QROX_MTP_DRAFT
     y=$QROX_COMPARE_CAP
-    if [[ $y == run ]]; then y=$x; fi
+    if [[ $y == run || $y == probe ]]; then y=$x; fi
     export QROX_MTP_DRAFT="$x,$y,$x,$y,$y,$x"
 fi
 export QROX_MTP_END=1
@@ -199,13 +202,19 @@ if [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
     }
 fi
 if [[ -n ${QROX_COMPARE_CAP:-} ]]; then
-    if [[ $QROX_COMPARE_CAP == run ]]; then
+    if [[ $QROX_COMPARE_CAP == run || $QROX_COMPARE_CAP == probe ]]; then
+        if [[ $QROX_COMPARE_CAP == probe ]]; then
+            awk '/^mtp_probe_pct=98$/ { active=1 }
+                 /^seq=0 ids=/ { ++n; if (active+0 != (n==2 || n==4 || n==5)) bad=1; active=0 }
+                 END { exit bad || n!=6 }' "$work/run"
+        fi
         awk '/^mtp_run_cap=true$/ { active=1 }
              /^seq=0 ids=/ { ++n; if (active+0 != (n==2 || n==4 || n==5)) bad=1; active=0 }
              END { exit bad || n!=6 }' "$work/run"
     fi
     [[ $(awk -F= '/^mtp_draft=/{print $2}' "$work/run" | paste -sd, -) == "$QROX_MTP_DRAFT" ]] || exit 1
 fi
+awk -f benches/check_mtp_match.awk "$work/run"
 i=0
 for policy in "${rounds[@]}"; do
     i=$((i+1))
@@ -217,4 +226,4 @@ done
 if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 || ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$work/run"
 fi
-grep -E '^(mtp_(draft|run_cap|pair_price|outcome|calibrate|low_window|single_window|single_pairs|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"
+grep -E '^(mtp_(draft|probe_pct|run_cap|pair_price|match|outcome|calibrate|low_window|single_window|single_pairs|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"

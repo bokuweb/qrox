@@ -277,6 +277,7 @@ struct Execution {
     mtp_joint_ffn: bool,
     mtp_draft_run: bool,
     mtp_run_cap: bool,
+    mtp_run_probe: bool,
     adaptive_mtp: bool,
     mtp_chain_gate: bool,
     mtp_chain_fast: bool,
@@ -2497,7 +2498,7 @@ pub fn run(
         }
         let floor = probe_pct[round % probe_pct.len()];
         if floor != 0 {
-            if !mtp_chain_probe { return Err(invalid()); }
+            if !mtp_chain_probe && !mtp_run_cap { return Err(invalid()); }
             mtp_confidence.set_probe_floor(floor);
             println!("mtp_probe_pct={floor}");
         }
@@ -2585,6 +2586,7 @@ pub fn run(
             mtp_bias: mtp_bias[round % mtp_bias.len()],
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_run_cap,
+            mtp_run_probe: mtp_run_cap && floor != 0,
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_chain_gate,
             mtp_chain_fast,
@@ -8756,6 +8758,7 @@ impl Model {
         let mut copy_accepted = 0;
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_by_depth = [MtpCost::default(); 5];
+        let mut mtp_by_match = [[MtpCost::default(); 6]; 5];
         let mut mtp_committed = 0usize;
         let full_gate = crate::moe::FULL_SPLIT.with_borrow(Clone::clone);
         let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| {
@@ -9048,6 +9051,7 @@ impl Model {
             let mut scored_depth = 1;
             let mut copied_tail = None;
             let mut mtp_cost_index = None;
+            let mut match_cost = None;
             let mut proposal_elapsed = Duration::ZERO;
             let mut budget_start = None;
             let mut margins = [0.; 5];
@@ -9294,7 +9298,7 @@ impl Model {
                                 };
                                 let cap = mtp_limit.min(remaining - 1);
                                 let (depth, policy) = if execution.mtp_run_cap {
-                                    (draft_run.cap(pos, cap), policy)
+                                    draft_run.plan(pos, cap, policy, execution.mtp_run_probe)
                                 } else if execution.mtp_chain_probe {
                                     chain_gate.probe(pos, cap, policy)
                                 } else if execution.mtp_chain_gate {
@@ -10341,7 +10345,12 @@ impl Model {
                     let index =
                         usize::from(history_extended) * 2 + usize::from(matched < mtp_depth);
                     mtp_cost_index = Some(index);
-                    for cost in [&mut mtp_costs[index], &mut mtp_by_depth[mtp_depth - 1]] {
+                    if trace {
+                        match_cost = Some(&mut mtp_by_match[mtp_depth - 1][matched]);
+                    }
+                    for cost in [&mut mtp_costs[index], &mut mtp_by_depth[mtp_depth - 1]]
+                        .into_iter().chain(match_cost.as_deref_mut())
+                    {
                         cost.calls += 1;
                         cost.proposed += mtp_depth;
                         cost.accepted += matched;
@@ -10356,7 +10365,7 @@ impl Model {
                     for cost in [
                         &mut mtp_costs[mtp_cost_index.unwrap()],
                         &mut mtp_by_depth[mtp_depth - 1],
-                    ] {
+                    ].into_iter().chain(match_cost.as_deref_mut()) {
                         cost.target += timer - start;
                         cost.logits += end - timer;
                         cost.committed += keep[0];
@@ -10563,6 +10572,9 @@ impl Model {
                 if learned_batch && mtp.is_some() {
                     mtp_costs[mtp_cost_index.unwrap()].recovery += recovery_elapsed;
                     mtp_by_depth[mtp_depth - 1].recovery += recovery_elapsed;
+                    if let Some(cost) = match_cost {
+                        cost.recovery += recovery_elapsed;
+                    }
                     mtp_recovery += recovery_elapsed;
                     if execution.mtp_cost_guard {
                         let elapsed = proposal_elapsed + (head_end.unwrap() - verify_start.unwrap())
@@ -10709,6 +10721,12 @@ impl Model {
                 println!("mtp_copy_min={} hits_by_depth={copy_hits:?} copied={copied} accepted={copy_accepted}", execution.mtp_copy_min);
             }
             if trace {
+                for (i, row) in mtp_by_match.iter().enumerate() {
+                    for (hits, c) in row.iter().enumerate().filter(|(_, c)| c.calls > 0) {
+                        println!("mtp_match={} hits={hits} calls={} committed={} proposal_ms={:.3} target_ms={:.3} logits_ms={:.3} recovery_ms={:.3}",
+                            i + 1, c.calls, c.committed, ms(c.draft), ms(c.target), ms(c.logits), ms(c.recovery));
+                    }
+                }
                 // The tile width includes padding. Group by actual proposed depth,
                 // including copied tokens, and charge misses to the same depth.
                 for (i, c) in mtp_by_depth.iter().enumerate() {

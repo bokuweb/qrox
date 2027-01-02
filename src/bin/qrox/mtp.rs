@@ -265,6 +265,18 @@ impl DraftRun {
         }
     }
 
+    // Before a verified streak, only cross the two-token boundary when
+    // the cumulative score of both guesses clears the probe threshold.
+    pub fn plan(&self, pos: usize, limit: usize, mut policy: Confidence, probe: bool) -> (usize, Confidence) {
+        let cap = self.cap(pos, limit);
+        if probe && cap < limit {
+            policy.probe_at = cap;
+            (limit, policy)
+        } else {
+            (cap, policy)
+        }
+    }
+
     pub fn verified(&mut self, pos: usize, depth: usize, matched: usize) {
         self.hits = if matched != depth {
             0
@@ -297,6 +309,25 @@ fn draft_run_cap_respects_tail_gaps_and_rejected_chains() {
     run.verified(6, 5, 4);
     assert_eq!(run.cap(11, 5), 2);
     assert_eq!(run.cap(11, 0), 0);
+}
+
+#[test]
+fn draft_run_probe_only_changes_the_cold_pair_boundary() {
+    let mut base = Confidence::new(70, 45, 70, 0).unwrap();
+    base.set_probe_floor(98);
+    let mut run = DraftRun::default();
+    assert_eq!(run.plan(0, 5, base, false).0, 2);
+    let (depth, cold) = run.plan(0, 5, base, true);
+    assert_eq!(depth, 5);
+    assert_eq!(cold.thresholds(0, 0.8), (false, true));
+    assert_eq!(cold.thresholds(1, 0.97), (false, false));
+    assert_eq!(cold.thresholds(1, 0.98), (false, true));
+    assert_eq!(cold.thresholds(1, 0.40), (true, false));
+    assert_eq!(run.plan(0, 1, base, true).0, 1);
+    run.verified(0, 5, 5);
+    assert_eq!(run.plan(6, 5, base, true).1.thresholds(1, 0.8), (false, true));
+    run.verified(6, 3, 1);
+    assert_eq!(run.plan(8, 5, base, true).1.thresholds(1, 0.8), (false, false));
 }
 
 #[test]
