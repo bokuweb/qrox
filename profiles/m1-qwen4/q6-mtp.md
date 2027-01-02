@@ -6657,3 +6657,31 @@ QROX_MTP_REFERENCE=profiles/m1-qwen4/story-q6-greedy.ids \
 QROX_MTP_READ_LOGS="$log1:$log2" \
 cargo test --locked --bin qrox profile_observed_paths -- --ignored --nocapture
 ```
+
+### EPYCでの短い検証区間のQ8出力投影
+
+AVX-512 VNNIのPanel16で4096入力（128ブロック）、3・4列に限り、
+8個の部分和を4行まとめて縮約する。3列は余分な列を並べ替え、12要素だけを
+マスク付きで書き込む。2048入力の3列は最初の試行で1882→2035 µsに
+退行したため従来のまま。2・5・6列や非パネル経路の設定は変更しない。
+
+下表は公開CIの合成Q8重み、1スレッド、2048出力行、各20回の中央値を3組。
+単位はµs、各組で新旧を交互に計測。9V45では試作、9V74では採用後の
+score_prefixを従来版と比較し、全出力のビット一致を検査した。
+9V74ではさらに元の行配列のmatvec_prefixとも2〜5列で照合した。
+
+| CPU | 列数 | 従来→変更後 1 | 2 | 3 |
+| --- | ---: | ---: | ---: | ---: |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/53241200175) | 3 | 232.7→216.0 | 232.9→215.0 | 239.7→217.9 |
+| 9V45 | 4 | 285.7→281.8 | 287.8→280.9 | 283.1→279.2 |
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/53241474919) | 3 | 352.1→349.9 | 350.8→340.7 | 346.2→342.4 |
+| 9V74 | 4 | 453.0→448.5 | 453.4→449.9 | 458.7→451.5 |
+
+GDNでは既存の短いパネル経路を選択した場合に適用する。
+比較用スクリプトは benches/mtp_head_six.sh の gdn-short。
+Macのstoryで観測した検証25回の一例では3列4回、4列1回のみ。
+この回数は適用できる幅の例で、AMDでの実行回数や生成速度は未測定。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --lib short_reductions -- --include-ignored --nocapture --test-threads=1
+```
