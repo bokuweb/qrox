@@ -6934,3 +6934,39 @@ export QROX_FIRST_SHARD="$shard1" QROX_COMPARE_REUSE_TILE=1 QROX_SCAN_COMMIT=1
 cargo test --release --locked --bin qrox -- --ignored --nocapture profile_live_gdn
 QROX_SCAN_REJECT=1 cargo test --release --locked --bin qrox -- --ignored --nocapture profile_live_gdn
 ```
+
+### 前回の確定位置と棄却位置から次のExpertを予測する
+
+UD-Q6_K の実モデルログを Rust で再生した。自由生成8件の連続した検証304組のうち、
+前回の検証で棄却があったのは140組。JSON転記1件は10組とも全採択。
+各ファイルの先頭の生成だけを使い、入力処理、初回の検証、単独の末尾を評価から除外した。
+同一層で前回最後に確定した位置をAとし、最初に棄却された位置をBとする。
+全採択ならAのひとつ前をBとする。A、Bは次のルーティングより前に確定している。
+順位はAでの選択順。下表は各Expertの重みサイズで加重した割合。
+
+| 入力 | 予測に使うExpert | 的中率 | 次の検証のExpert読み出しをカバー | 外れによる追加量 |
+|---|---|---:|---:|---:|
+| 自由生成 | Aの全8件 | 62.36% | 41.42% | 25.00% |
+| 自由生成 | AとBの共通分 | 80.89% | 29.27% | 6.92% |
+| 自由生成 | Aの上位4件でBにもある | 87.70% | 20.17% | 2.83% |
+| 自由生成 | Aの上位2件でBにもある | 91.25% | 11.54% | 1.11% |
+| 自由生成 | Aの先頭でBにもある | 92.83% | 6.13% | 0.47% |
+| JSON転記 | Aの上位2件でBにもある | 81.69% | 2.75% | 0.62% |
+
+次の検証のいずれかの位置で同じ層の予測先が使われれば的中。
+後ろ2列の分母は次の検証で同じ層の重複をまとめたExpert量。
+自由生成の上位2件では予測45.740 GB、次の先頭で使用39.664 GB、
+全位置で使用41.737 GB、入力別の的中率83.84〜96.66%。
+毎回固定行列を2,557,231,104バイト読むと仮定すると、的中分は
+41.737 / (361.601 + 304 × 2.55723) = 3.66%。
+先読みは読み出し時刻を変えるだけで、この量の転送自体は必要になる。
+CPUキャッシュの滞留、競合、実効帯域や生成速度は未測定。実行経路の変更はなし。
+
+```sh
+# 単独のMTP生成で QROX_TRACE_ROUTE_IDS=1 QROX_TRACE_SCALAR_ROUTES=1
+# QROX_PROFILE_MTP_EXPERTS=1 を有効化。入力依存の記録はローカルに限定する。
+rustc --edition 2021 --test benches/mtp_prefetch.rs -o build/test_prefetch
+build/test_prefetch
+rustc --edition 2021 -O benches/mtp_prefetch.rs -o build/mtp_prefetch
+build/mtp_prefetch "$trace_dir"/*.routes
+```
