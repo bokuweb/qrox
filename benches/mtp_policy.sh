@@ -11,7 +11,7 @@ a=${4:-0,95,80}
 b=${5:-0,95,55}
 if [[ ${QROX_COMPARE_PAIR_TUNE:-0} == 1 ]]; then
     b=$a
-    export QROX_MTP_PAIR_TUNE=0,1,1,0 QROX_PROFILE_MTP_EXPERTS=1
+    export QROX_MTP_PAIR_TUNE=0,1,0,1,1,0 QROX_PROFILE_MTP_EXPERTS=1
     export QROX_MTP_LIVE_RUN=1
 elif [[ ${QROX_COMPARE_STACK_PAIR:-0} == 1 ]]; then
     [[ ${QROX_COMPARE_HEAD_LANES:-0} == 0 && ${QROX_COMPARE_PAIR_PRICE:-0} == 0 ]] || exit 2
@@ -85,6 +85,12 @@ export QROX_THREADS="$t,$t,$t,$t" QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1
 export QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768}
 export QROX_MTP_DRAFT=${QROX_POLICY_CAP:-5} QROX_MTP_FIRST_PCT="$af,$bf,$bf,$af"
 export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
+rounds=("$a" "$b" "$b" "$a")
+if [[ ${QROX_COMPARE_PAIR_TUNE:-0} == 1 ]]; then
+    # Warm both paths before the measured ABBA sequence.
+    export QROX_THREADS="$t,$t,$t,$t,$t,$t"
+    rounds=("$a" "$b" "${rounds[@]}")
+fi
 export QROX_MTP_END=1
 if [[ ${QROX_COMPARE_PAIR_TUNE:-0} != 1 ]]; then
     export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
@@ -95,10 +101,10 @@ if [[ ${QROX_COMPARE_PAIR_TUNE:-0} == 1 ]]; then
     awk '
         /^seq=0 ids=/ { n++ }
         /^mtp_pair_tune / {
-            if (n != 2 && n != 3) bad=1
+            if (n != 2 && n != 4 && n != 5) bad=1
             if ($4 ~ /^calls=[0-9]+$/ && substr($4,7)+0 > 16 && $NF ~ /^choice=(whole|split)$/) used[n]++
         }
-        END { exit bad || n != 4 || !used[2] || !used[3] }
+        END { exit bad || n != 6 || !used[2] || !used[4] || !used[5] }
     ' "$work/run" || { echo "missing calibrated pair calls or wrong round order" >&2; exit 1; }
     grep -E '^(mtp_pair_tune |mtp_expert_width=2 )' "$work/run"
 fi
@@ -176,7 +182,7 @@ if [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
     }
 fi
 i=0
-for policy in "$a" "$b" "$b" "$a"; do
+for policy in "${rounds[@]}"; do
     i=$((i+1))
     awk -v i="$i" '/^seq=0 ids=/ && ++n==i' "$work/run" >"$work/ids"
     bash benches/check_greedy.sh "$work/ids"
