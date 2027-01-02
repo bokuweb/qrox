@@ -529,6 +529,12 @@ pub fn matvec_gfni_packed<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32
     stream_layout::<K, false, false, 0, 2, 64, true, true, false>(w, x, y)
 }
 
+/// Same arithmetic as matvec_gfni_packed. Prefetch four output tiles
+/// ahead, keeping all reads within the current weight slice.
+pub fn matvec_gfni_packed_pf4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    stream_layout::<K, false, false, 4, 2, 64, true, true, false>(w, x, y)
+}
+
 /// Used only when the caller confirms GFNI and AVX-512 support.
 pub fn matvec_gfni_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
     stream_layout::<2, false, false, 4, 4, 64, false, true, false>(w, x, y)
@@ -730,6 +736,7 @@ fn blocks4_matches_single() {
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
             for f in [
+                matvec_gfni_packed_pf4::<K>,
                 stream_layout::<K, false, false, 0, 0, 64, false, false, true>,
                 stream_layout::<K, false, false, 0, 0, 64, false, true, true>,
             ] {
@@ -1877,7 +1884,7 @@ fn profile_q6_stream() {
             stream_layout::<K, false, false, 4, 4, 64, false, true, false>,
             stream_layout::<K, false, false, 0, 2, 64, false, true, false>,
             matvec_gfni_packed::<K>,
-            stream_layout::<K, false, false, 4, 2, 64, true, true, false>,
+            matvec_gfni_packed_pf4::<K>,
             stream_layout::<K, false, false, 0, 0, 64, false, false, true>,
             stream_layout::<K, false, false, 0, 0, 64, false, true, false>,
             stream_layout::<K, false, false, 0, 0, 64, false, true, true>,

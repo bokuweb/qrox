@@ -26,6 +26,10 @@ on:
         description: Compare vector scaling on Q5_K gate and up projections
         type: boolean
         default: false
+      gfni_pf4:
+        description: Isolate GFNI packed gate/up prefetch on mixed expert routes
+        type: boolean
+        default: false
       gfni_gate:
         description: Compare GFNI single gate and up on spread and concentrated expert routes
         type: boolean
@@ -195,9 +199,14 @@ jobs:
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi
-          if [[ "${{ inputs.gfni_gate }}" == true ]]; then
+          if [[ "${{ inputs.gfni_gate }}" == true || "${{ inputs.gfni_pf4 }}" == true ]]; then
             grep -qw gfni /proc/cpuinfo || exit 0
-            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_GFNI_GATE=1
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1
+            if [[ "${{ inputs.gfni_pf4 }}" == true ]]; then
+              export QROX_COMPARE_GFNI_PF4=1
+            else
+              export QROX_COMPARE_GFNI_GATE=1
+            fi
             for hot in 0 1; do
               echo "hot_routes=$hot"
               QROX_SYNTHETIC_HOT=$hot MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
