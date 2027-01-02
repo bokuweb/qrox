@@ -2762,6 +2762,11 @@ fn reject_tiles<const N: usize>(
     let packed = COMPACT_REJECT.get().then(|| {
         x[..width].iter().map(q8::Single::pack).collect::<Vec<_>>()
     });
+    let prefixes = if packed.is_some() && width == 64 && N > 2 && initial > 1 {
+        q8::RejectInputs::prepare(&x[..64 * initial.min(N - 1)])
+    } else {
+        None
+    };
     let live = AtomicUsize::new(initial);
     let skipped = AtomicUsize::new(0);
     const TILE: usize = 256;
@@ -2781,24 +2786,49 @@ fn reject_tiles<const N: usize>(
             next[0] = check_rows([best[0]], first, scores)?[0];
             return Ok(next);
         }
-        let mut rows = [[0.; N]; TILE];
-        let rows = &mut rows[..len];
-        let ok = match cols {
-            c if c == N => full(tile, rows),
-            1 => q8::matvec_prefix::<1, N>(tile, &x[..width], rows),
-            2 => q8::matvec_prefix::<2, N>(tile, &x[..2 * width], rows),
-            3 => q8::matvec_prefix::<3, N>(tile, &x[..3 * width], rows),
-            4 => q8::matvec_prefix::<4, N>(tile, &x[..4 * width], rows),
-            5 => q8::matvec_prefix::<5, N>(tile, &x[..5 * width], rows),
-            _ => unreachable!(),
+        // Only the surviving columns need scores, finite checks and a reduction.
+        let next = if let Some(inputs) = prefixes.as_ref().filter(|_| cols < N) {
+            macro_rules! compact {
+                ($k:literal) => {{
+                    let mut scratch = [[0.; $k]; TILE];
+                    let scores = &mut scratch[..len];
+                    if !inputs.project(tile, scores) {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    let mut next = best;
+                    next[..$k].copy_from_slice(&check_rows(
+                        best[..$k].try_into().unwrap(), first, scores,
+                    )?);
+                    next
+                }};
+            }
+            match cols {
+                2 => compact!(2),
+                3 => compact!(3),
+                4 => compact!(4),
+                5 => compact!(5),
+                _ => unreachable!(),
+            }
+        } else {
+            let mut rows = [[0.; N]; TILE];
+            let rows = &mut rows[..len];
+            let ok = match cols {
+                c if c == N => full(tile, rows),
+                1 => q8::matvec_prefix::<1, N>(tile, &x[..width], rows),
+                2 => q8::matvec_prefix::<2, N>(tile, &x[..2 * width], rows),
+                3 => q8::matvec_prefix::<3, N>(tile, &x[..3 * width], rows),
+                4 => q8::matvec_prefix::<4, N>(tile, &x[..4 * width], rows),
+                5 => q8::matvec_prefix::<5, N>(tile, &x[..5 * width], rows),
+                _ => unreachable!(),
+            };
+            if !ok {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            check_rows(best, first, rows)?
         };
-        if !ok {
-            return Err(ErrorKind::InvalidInput.into());
-        }
         if cols < N {
             skipped.fetch_add(len * (N - cols), Relaxed);
         }
-        let next = check_rows(best, first, rows)?;
         for i in 0..cols - 1 {
             let (score, id) = next[i];
             if score > thresholds[i] || (score == thresholds[i] && id < draft[i]) {
@@ -2901,6 +2931,97 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
         EXPAND_Q8.set(expand);
         PACK_MIN_ROWS.set(old);
     }
+}
+
+#[test]
+fn reject_scales_match_every_live_width() {
+    let mut seed = 19u32;
+    let mut block = || Block {
+        scale: (0x2000 + (seed as u16 & 0x1fff)).to_le_bytes(),
+        values: std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as i8
+        }),
+    };
+    let w: Vec<_> = (0..259 * 64).map(|_| block()).collect();
+    let x: Vec<_> = (0..6 * 64).map(|_| block()).collect();
+    let cache = q8::RejectInputs::prepare(&x[..320]).unwrap();
+    fn check<const K: usize>(cache: &q8::RejectInputs, w: &[Block], x: &[Block]) {
+        let mut compact = [[0.; K]; 259];
+        let mut full = [[0.; 6]; 259];
+        assert!(q8::matvec_prefix::<K, 6>(w, &x[..64 * K], &mut full));
+        assert!(cache.project(w, &mut compact));
+        for (a, b) in compact.iter().zip(full) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits)[..K]);
+        }
+    }
+    check::<2>(&cache, &w, &x);
+    check::<3>(&cache, &w, &x);
+    check::<4>(&cache, &w, &x);
+    check::<5>(&cache, &w, &x);
+
+    // Exercise the live-width dispatch with a partial final tile. Force each
+    // mismatch before the first tile by including the true winner as a hint.
+    let gold = greedy::<6>(&w, &x).unwrap();
+    let old = COMPACT_REJECT.replace(true);
+    for pos in 0..5 {
+        let mut draft = gold[..5].to_vec();
+        draft[pos] = (gold[pos] + 1) % 259;
+        let (ids, skipped) = reject_prefix_with_candidates::<6>(
+            &w, &x, &draft, &[gold[pos] as usize],
+        ).unwrap();
+        assert_eq!(ids[..=pos], gold[..=pos]);
+        assert_eq!(ids[pos + 1..], [0; 6][pos + 1..]);
+        assert_eq!(skipped, (5 - pos) * 259);
+    }
+    COMPACT_REJECT.set(old);
+}
+
+#[test]
+#[ignore = "requires QROX_Q8_OUTPUT and QROX_Q8_INPUTS"]
+fn profile_live_reject() {
+    let w = read_profile_blocks(std::env::var_os("QROX_Q8_OUTPUT").unwrap());
+    let x = read_profile_blocks(std::env::var_os("QROX_Q8_INPUTS").unwrap());
+    assert_eq!(w.len(), 248320 * 64);
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    pool.install(|| {
+        let x = &x[..6 * 64];
+        let gold = greedy::<6>(&w, x).unwrap();
+        let old = COMPACT_REJECT.get();
+        for live in 1..=6 {
+            let mut draft = gold[..5].to_vec();
+            if live < 6 {
+                draft[live - 1] = (gold[live - 1] + 1) % 248320;
+            }
+            let mut times: [Vec<_>; 3] = Default::default();
+            for cycle in 0..8 {
+                for mode in if cycle % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] } {
+                    COMPACT_REJECT.set(mode == 2);
+                    let start = std::time::Instant::now();
+                    let (ids, skip) = if mode == 0 {
+                        (greedy::<6>(&w, x).unwrap(), 0)
+                    } else {
+                        reject_prefix_with_candidates::<6>(&w, x, &draft,
+                            &[gold[live - 1] as usize]).unwrap()
+                    };
+                    let elapsed = start.elapsed().as_micros();
+                    assert_eq!(ids[..live], gold[..live]);
+                    if mode != 0 {
+                        assert_eq!(skip, (6 - live) * 248320);
+                        assert_eq!(ids[live..], [0; 6][live..]);
+                    }
+                    if cycle >= 2 {
+                        times[mode].push(elapsed);
+                    }
+                }
+            }
+            eprintln!("live={live} full/strided/compact us={:?}", times.map(|mut t| {
+                t.sort_unstable();
+                (t[2] + t[3]) / 2
+            }));
+        }
+        COMPACT_REJECT.set(old);
+    });
 }
 
 #[test]

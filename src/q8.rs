@@ -1878,6 +1878,37 @@ impl<'a, const B: usize> PrefixPair<'a, B> {
     }
 }
 
+/// Share activation scales across vocabulary tiles after speculative rejection.
+pub struct RejectInputs<'a> {
+    x: &'a [Block],
+    scales: [f32; 5 * 64],
+}
+
+impl<'a> RejectInputs<'a> {
+    pub fn prepare(x: &'a [Block]) -> Option<Self> {
+        if !x.len().is_multiple_of(64) || !(128..=320).contains(&x.len()) {
+            return None;
+        }
+        let mut scales = [0.; 5 * 64];
+        for (s, b) in scales.iter_mut().zip(x) {
+            *s = b.factor();
+        }
+        Some(Self { x, scales })
+    }
+
+    pub fn project<const N: usize>(&self, matrix: &[Block], out: &mut [[f32; N]]) -> bool {
+        if !(2..=5).contains(&N) || N * 64 > self.x.len()
+            || out.len().checked_mul(64) != Some(matrix.len())
+        {
+            return false;
+        }
+        for (w, dst) in matrix.chunks_exact(64).zip(out) {
+            rows_impl::<N, _, true, false>(&self.x[..64 * N], w, dst, &self.scales[..64 * N]);
+        }
+        true
+    }
+}
+
 /// Decode activation scales once per worker chunk. Keep both 34-byte Q8
 /// streams in their original layout and retain the usual reduction order.
 pub fn scaled_prefix<const N: usize>(

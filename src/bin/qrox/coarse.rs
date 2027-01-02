@@ -279,29 +279,33 @@ mod tests {
         let inputs = read(std::env::var_os("QROX_Q8_INPUTS").unwrap());
         assert_eq!(w.len(), 248320 * B);
         assert!(!inputs.is_empty() && inputs.len().is_multiple_of(B));
-        let now = Instant::now();
-        let expected: Vec<_> = inputs
-            .chunks_exact(B)
-            .map(|x| crate::parallel::greedy::<1>(&w, x).unwrap())
-            .collect();
-        eprintln!(
-            "full columns={} us={}",
-            expected.len(),
-            now.elapsed().as_micros()
-        );
-        for bound in [Bound::Proven, Bound::Five, Bound::Six] {
-            let mut head = Head::pack(&w, bound).unwrap();
-            head.pause = 0;
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        pool.install(|| {
+            eprintln!("threads={}", rayon::current_num_threads());
             let now = Instant::now();
-            for (x, id) in inputs.chunks_exact(B).zip(&expected) {
-                assert_eq!(head.greedy::<1>(&w, x).unwrap(), *id);
-            }
+            let expected: Vec<_> = inputs
+                .chunks_exact(B)
+                .map(|x| crate::parallel::greedy::<1>(&w, x).unwrap())
+                .collect();
             eprintln!(
-                "{bound:?} us={} stats={:?}",
-                now.elapsed().as_micros(),
-                head.take_stats()
+                "full columns={} us={}",
+                expected.len(),
+                now.elapsed().as_micros()
             );
-        }
+            for bound in [Bound::Proven, Bound::Five, Bound::Six] {
+                let mut head = Head::pack(&w, bound).unwrap();
+                head.pause = 0;
+                let now = Instant::now();
+                for (x, id) in inputs.chunks_exact(B).zip(&expected) {
+                    assert_eq!(head.greedy::<1>(&w, x).unwrap(), *id);
+                }
+                eprintln!(
+                    "{bound:?} us={} stats={:?}",
+                    now.elapsed().as_micros(),
+                    head.take_stats()
+                );
+            }
+        });
     }
 
     #[test]
