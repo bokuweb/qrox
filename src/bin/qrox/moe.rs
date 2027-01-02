@@ -704,11 +704,13 @@ thread_local! {
     pub(super) static TRIPLE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static EARLY_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ALIGN_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static PF16_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static AHEAD_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SCALE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EARLY_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static ALIGN_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static PF16_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static AHEAD_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static TUNED_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1187,6 +1189,10 @@ thread_local! {
 fn paired_q6<const K: usize>(w: &[u8], q: &[[Input; K]; 2], y: [&mut [f32]; 2]) -> bool {
     if TUNED_PAIR.get() {
         TUNED_CALLS.set(TUNED_CALLS.get() + 1);
+        if K == 2 && PF16_PAIR.get() {
+            PF16_CALLS.set(PF16_CALLS.get() + 1);
+            return q6::matvec_pair_down_pf16(w, q, y);
+        }
         if K == 8 && EARLY_PAIR.get() {
             EARLY_CALLS.set(EARLY_CALLS.get() + 1);
             return q6::matvec_early_gate_pair(w, q, y);
@@ -3594,10 +3600,11 @@ fn tuned_q6_triple_matches_split_experts() {
 #[test]
 fn tuned_q6_pair_matches_whole_and_split_experts() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    for early in [false, true] {
+    for (early, pf16) in [(false, false), (true, false), (false, true), (true, true)] {
         pool.broadcast(|_| {
             TUNED_PAIR.set(true);
             EARLY_PAIR.set(early);
+            PF16_PAIR.set(pf16);
         });
         pool.install(|| {
             for (kind, size) in [(13, 176), (14, 210)] {
@@ -3622,6 +3629,8 @@ fn tuned_q6_pair_matches_whole_and_split_experts() {
         assert!(pool.broadcast(|_| TUNED_CALLS.take()).iter().sum::<usize>() > 0);
         let hits = pool.broadcast(|_| EARLY_CALLS.take()).iter().sum::<usize>();
         assert_eq!(hits > 0, early);
+        let down = pool.broadcast(|_| PF16_CALLS.take()).iter().sum::<usize>();
+        assert_eq!(down > 0, pf16);
         assert_eq!(pool.broadcast(|_| ALIGN_CALLS.take()).iter().sum::<usize>(), 0);
     }
 }

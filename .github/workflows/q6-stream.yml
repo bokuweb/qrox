@@ -197,9 +197,13 @@ jobs:
             ./q6-tests q6:: --test-threads=1
             if [[ "${{ inputs.early_down }}" == true ]]; then export QROX_PAIR_DOWN_PREFETCH=1; fi
             QROX_PAIR_ABBA=1 QROX_PAIR_EARLY=1 ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
-            if [[ "${{ inputs.early_down }}" == true ]]; then exit 0; fi
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1
-            export QROX_COMPARE_EARLY_PAIR=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
+            if [[ "${{ inputs.early_down }}" == true ]]; then
+              export QROX_COMPARE_PF16_PAIR=1
+            else
+              export QROX_COMPARE_EARLY_PAIR=1
+            fi
+            export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
             MTP_END=true MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi

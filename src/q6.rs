@@ -1254,6 +1254,16 @@ pub fn matvec_pair_scales<const K: usize, const PACK: bool>(
     }
 }
 
+/// Two shared down projections. Keep the tuned correction and scale order,
+/// prefetching 16 rows (6720 bytes) ahead within this expert slice.
+pub fn matvec_pair_down_pf16<const K: usize>(
+    w: &[u8], x: &[[Input; K]; 2], y: [&mut [f32]; 2],
+) -> bool {
+    K == 2 && two_stream::<K, 2, 4, 4, false, true, false, false, 16, 64, false, false>(
+        w, x.each_ref(), y,
+    )
+}
+
 /// Pair gate/up only. Prefetch the next selected row, never a guessed expert.
 pub fn matvec_pair_prefetch<const K: usize>(
     w: &[u8],
