@@ -585,6 +585,48 @@ fn matvec_blocks4_impl<
 ) -> bool {
     stream_layout::<K, ALIGNED, GROUP, PF, C, STRIDE, false, false, false>(w, x, y)
 }
+// Multiply adjacent bytes first. Each signed pair is bounded by
+// 2 * 63 * 128 = 16128, so VPMADDUBSW never saturates. Scale each
+// plane independently, then subtract the Q6 zero point once per block.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn word_dot<const GFNI: bool>(w: &[u8; 210], x: &Input) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    unsafe {
+        let sc = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(192).cast()));
+        let sums = _mm256_loadu_si256(x.sums.as_ptr().cast());
+        let bias = _mm256_madd_epi16(_mm256_slli_epi16::<5>(sc), sums);
+        let mut lo = _mm512_setzero_si512();
+        let mut hi = _mm512_setzero_si512();
+        for h in 0..2 {
+            let (a, b) = unpack_half::<GFNI>(w, h);
+            let q = x.q.as_ptr().add(h * 128);
+            let scales = |plane: usize| {
+                let idx: [i16; 32] = core::array::from_fn(|i| (h * 8 + plane * 4 + i / 8) as i16);
+                _mm512_permutexvar_epi16(core::mem::transmute(idx), _mm512_zextsi256_si512(sc))
+            };
+            let da = _mm512_maddubs_epi16(a, _mm512_loadu_si512(q.cast()));
+            let db = _mm512_maddubs_epi16(b, _mm512_loadu_si512(q.add(64).cast()));
+            lo = _mm512_dpwssd_epi32(lo, da, scales(0));
+            hi = _mm512_dpwssd_epi32(hi, db, scales(1));
+        }
+        _mm512_sub_epi32(_mm512_add_epi32(lo, hi), _mm512_zextsi256_si512(bias))
+    }
+}
+
+fn word_stream<const K: usize, const GFNI: bool, const PF: usize>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
+    stream_kernel::<K, false, false, PF, 0, 64, false, GFNI, false, true>(w, x, y)
+}
+
 fn stream_layout<
     const K: usize,
     const ALIGNED: bool,
@@ -595,6 +637,25 @@ fn stream_layout<
     const SHUFFLE: bool,
     const GFNI: bool,
     const EARLY: bool,
+>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
+    stream_kernel::<K, ALIGNED, GROUP, PF, C, STRIDE, SHUFFLE, GFNI, EARLY, false>(w, x, y)
+}
+
+fn stream_kernel<
+    const K: usize,
+    const ALIGNED: bool,
+    const GROUP: bool,
+    const PF: usize,
+    const C: usize,
+    const STRIDE: usize,
+    const SHUFFLE: bool,
+    const GFNI: bool,
+    const EARLY: bool,
+    const WORDS: bool,
 >(
     w: &[u8],
     x: &[Input; K],
@@ -643,6 +704,9 @@ fn stream_layout<
                 let blocks = group.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 4, _>(|i| {
                     let k = (4 * g + i) % K;
+                    if WORDS {
+                        return word_dot::<GFNI>(&blocks[i], &x[k]);
+                    }
                     let q = aligned.as_ref().map_or(&x[k].q, |a| &a.0[k]);
                     dot_layout::<1, C, SHUFFLE, GFNI, EARLY>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0
                         [0]
@@ -715,6 +779,10 @@ fn blocks4_matches_single() {
             let mut actual = [0.; 11];
             let data = &w[..n * K * 210];
             assert!(matvec::<true>(data, &x, &mut expected[..n]));
+            assert!(word_stream::<K, true, 0>(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            assert!(word_stream::<K, false, 0>(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             assert!(matvec_blocks4(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
@@ -1890,7 +1958,7 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 29] = [
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 32] = [
             matvec_blocks4_impl::<K, false, false, 0, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 1, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 2, 4, 64>,
@@ -1931,6 +1999,9 @@ fn profile_q6_stream() {
             stream_layout::<K, true, true, 0, 2, 64, true, true, false>,
             stream_layout::<K, false, false, 0, 4, 64, true, true, false>,
             stream_layout::<K, false, false, 4, 4, 64, true, true, false>,
+            word_stream::<K, false, 0>,
+            word_stream::<K, true, 0>,
+            word_stream::<K, true, 4>,
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1945,7 +2016,7 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 29];
+            let mut times = [[0u128; 15]; 32];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1969,7 +2040,7 @@ fn profile_q6_stream() {
                 a[7]
             });
             std::println!(
-                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4,split,gfni_late,gfni_split,gfni_align,gfni_group,gfni_align_group,gfni_seed_shuffle,gfni_seed_shuffle_pf4 ns={med:?}"
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4,split,gfni_late,gfni_split,gfni_align,gfni_group,gfni_align_group,gfni_seed_shuffle,gfni_seed_shuffle_pf4,words,words_gfni,words_gfni_pf4 ns={med:?}"
             );
         }
     }
