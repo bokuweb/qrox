@@ -619,6 +619,7 @@ fn word_dot<const GFNI: bool>(w: &[u8; 210], x: &Input) -> core::arch::x86_64::_
     }
 }
 
+#[cfg(test)]
 fn word_stream<const K: usize, const GFNI: bool, const PF: usize>(
     w: &[u8],
     x: &[Input; K],
@@ -781,8 +782,10 @@ fn blocks4_matches_single() {
             assert!(matvec::<true>(data, &x, &mut expected[..n]));
             assert!(word_stream::<K, true, 0>(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
             assert!(word_stream::<K, false, 0>(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
             assert!(matvec_blocks4(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
