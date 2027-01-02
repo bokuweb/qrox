@@ -6685,3 +6685,33 @@ Macのstoryで観測した検証25回の一例では3列4回、4列1回のみ。
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --lib short_reductions -- --include-ignored --nocapture --test-threads=1
 ```
+
+### MTPの共有Expertで2位置の縮約を使い分ける
+
+QROX_SHARED_PANEL6=1 で2位置を処理する場合、gate/upは16行で入力とスケールを共有し、
+downは8行ずつ既存のSIMD縮約を使う。既定のパネル有効化条件や重み形式は変更しない。
+再現は AVX-512 VNNI で gh workflow run six.yml -f shared_pairs=true。
+カーネルは単一スレッド、合成Q8重み、各8回の暖機後、順序を変えながら24回の中央値を
+3組計測。1層は同じ配列を繰り返し、40層は各射影別に異なる重みを順に読む。
+40層分のgate/upは約85 MiB、downは約42.5 MiB。実際の層間の他演算は含めない。
+
+[EPYC 9V45の候補比較](https://github.com/bokuweb/qrox/actions/runs/53241972425/attempts/2)。
+各列は3組の中央値（µs）。従来は8行ずつ計算し、最後に行ごとに縮約していた。
+専用版は2列をまとめて縮約する。
+
+| 射影 | 層 | 従来 | 8行版 | 16行版 | 採用 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| gate/up | 1 | 31.10 | 30.49 | 26.87 | 16行 |
+| gate/up | 40 | 3998.24 | 3890.01 | 3517.40 | 16行 |
+| down | 1 | 16.18 | 14.32 | 13.32 | 8行 |
+| down | 40 | 1738.40 | 1610.67 | 2583.23 | 8行 |
+
+downを16行にすると40層で全3組とも47〜51%遅くなるため、1層でも40層でも短縮した
+8行を選んだ。gate/upとdownは別々に計測しており、合計時間を生成速度に換算できない。
+
+[最終構成のXeon 6973P-Cでの確認](https://github.com/bokuweb/qrox/actions/runs/53242254977)。
+通常のscore_prefix呼び出しで40層のgate/upは5546→4740 µs、downは2195→2045 µs。
+両CPUで全候補の行列出力を従来版とビット比較した。別途4スレッドのデバッグテストで
+元の重みを解放後に2〜5列の共有Expert全体を計算し、再配置前と全出力がビット一致した。
+EPYCでは候補比較時のテストは両射影が16行、最終構成のテストはXeon。
+c8a.8xlargeの実モデル速度は未確認。
