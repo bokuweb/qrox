@@ -1,4 +1,4 @@
-//! Greedy vocabulary search that reads a four- or six-bit head first and rescores
+//! Greedy vocabulary search that reads a four- to six-bit head first and rescores
 //! every row that could still win. `Bound::Proven` equals a scan of all Q8_0
 //! rows. `Bound::Likely` assumes that omitted bits act like independent noise.
 use qrox::q8::{
@@ -17,6 +17,8 @@ const PAUSE: usize = 32;
 pub enum Bound {
     /// Cauchy-Schwarz. Never drops the winner, but needs a clear winner.
     Proven,
+    /// Five bits with the same conservative bound.
+    Five,
     /// Same bound with a smaller quantization error.
     Six,
     /// Eight standard deviations of independent errors. Not a guarantee.
@@ -27,7 +29,7 @@ pub enum Bound {
 impl Bound {
     fn factor(self) -> f32 {
         match self {
-            Self::Proven | Self::Six => 1.,
+            Self::Proven | Self::Five | Self::Six => 1.,
             Self::Draft => 2. / ((32 * B) as f32).sqrt(),
             Self::Likely => 8. / ((32 * B) as f32).sqrt(),
         }
@@ -36,6 +38,7 @@ impl Bound {
 
 pub struct Head {
     panels: Vec<Panel<B>>,
+    five: Vec<Panel<B, 320>>,
     six: Vec<Panel<B, 384>>,
     pub bound: Bound,
     pause: usize,
@@ -59,12 +62,19 @@ impl Head {
             return None;
         }
         Some(Self {
-            panels: if bound == Bound::Six {
+            panels: if matches!(bound, Bound::Five | Bound::Six) {
                 Vec::new()
             } else {
                 w.par_chunks_exact(16 * B)
                     .map(Panel::pack)
                     .collect::<Option<_>>()?
+            },
+            five: if bound == Bound::Five {
+                w.par_chunks_exact(16 * B)
+                    .map(Panel::pack)
+                    .collect::<Option<_>>()?
+            } else {
+                Vec::new()
             },
             six: if bound == Bound::Six {
                 w.par_chunks_exact(16 * B)
@@ -83,7 +93,9 @@ impl Head {
         })
     }
     pub fn bytes(&self) -> usize {
-        std::mem::size_of_val(&self.panels[..]) + std::mem::size_of_val(&self.six[..])
+        std::mem::size_of_val(&self.panels[..])
+            + std::mem::size_of_val(&self.five[..])
+            + std::mem::size_of_val(&self.six[..])
     }
     /// Columns searched, rows rescored from Q8_0, and full scans since last read.
     pub fn take_stats(&self) -> [usize; 3] {
@@ -96,7 +108,9 @@ impl Head {
     }
 
     pub fn greedy<const N: usize>(&self, w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
-        if x.len() != N * B || w.len() != (self.panels.len() + self.six.len()) * 16 * B {
+        if x.len() != N * B
+            || w.len() != (self.panels.len() + self.five.len() + self.six.len()) * 16 * B
+        {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         self.calls.fetch_add(N, Relaxed);
@@ -121,7 +135,9 @@ impl Head {
     }
 
     fn search<const N: usize>(&self, w: &[Block], x: &[Block]) -> Option<[u64; N]> {
-        if self.six.is_empty() {
+        if !self.five.is_empty() {
+            self.search_panels(w, x, &self.five)
+        } else if self.six.is_empty() {
             self.search_panels(w, x, &self.panels)
         } else {
             self.search_panels(w, x, &self.six)
@@ -157,7 +173,7 @@ impl Head {
             let mut floor = leader.floor[c];
             // One exact score can remove the uncertainty on the lower side.
             // Keep equal upper bounds for the usual lowest-ID tie break.
-            if matches!(self.bound, Bound::Proven | Bound::Six)
+            if matches!(self.bound, Bound::Proven | Bound::Five | Bound::Six)
                 && norms[c] > 0.
                 && parts
                     .iter()
@@ -273,7 +289,7 @@ mod tests {
             expected.len(),
             now.elapsed().as_micros()
         );
-        for bound in [Bound::Proven, Bound::Six] {
+        for bound in [Bound::Proven, Bound::Five, Bound::Six] {
             let mut head = Head::pack(&w, bound).unwrap();
             head.pause = 0;
             let now = Instant::now();
@@ -348,9 +364,10 @@ mod tests {
             (1, Bound::Proven),
             (3, Bound::Proven),
             (3, Bound::Likely),
+            (3, Bound::Five),
             (3, Bound::Six),
         ] {
-            if bound == Bound::Six {
+            if matches!(bound, Bound::Five | Bound::Six) {
                 head = Head::pack(&w, bound).unwrap();
                 head.pause = 0;
             }

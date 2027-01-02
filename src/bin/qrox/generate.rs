@@ -930,6 +930,7 @@ pub fn run(
         .map(|s| match s {
             "0" => Ok(None),
             "1" => Ok(Some(crate::coarse::Bound::Proven)),
+            "5" => Ok(Some(crate::coarse::Bound::Five)),
             "6" => Ok(Some(crate::coarse::Bound::Six)),
             "likely" => Ok(Some(crate::coarse::Bound::Likely)),
             _ => Err(invalid()),
@@ -2774,10 +2775,14 @@ pub fn run(
         cached_coarse = model.coarse.take().or(cached_coarse);
         if let Some(bound) = coarse {
             let start = Instant::now();
-            let six = bound == crate::coarse::Bound::Six;
+            let layout = |mode| match mode {
+                crate::coarse::Bound::Five => 5,
+                crate::coarse::Bound::Six => 6,
+                _ => 4,
+            };
             let reusable = cached_coarse
                 .take()
-                .filter(|h| (h.bound == crate::coarse::Bound::Six) == six);
+                .filter(|h| layout(h.bound) == layout(bound));
             let mut head = match reusable {
                 Some(head) => head,
                 None => {

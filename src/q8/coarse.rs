@@ -1,6 +1,6 @@
-//! Four- or six-bit approximation of Q8_0 rows with a proven distance to the full score.
+//! Four- to six-bit approximation of Q8_0 rows with a proven distance to the full score.
 //!
-//! Every weight is split as `v = step * h + e`, with a signed 4- or 6-bit code. Only `h` is
+//! Every weight is split as `v = step * h + e`, with a signed 4- to 6-bit code. Only `h` is
 //! stored. Cauchy-Schwarz bounds the omitted `e` part, so a caller can discard
 //! rows that cannot win and score the others from the original weights.
 extern crate std;
@@ -60,12 +60,25 @@ pub fn norm(x: &[Block]) -> f32 {
 }
 
 impl<const B: usize, const BYTES: usize> Panel<B, BYTES> {
+    const FIVE: bool = BYTES == 320;
     const SIX: bool = BYTES == 384;
-    const STRIDE: i32 = if Self::SIX { 4 } else { STEP };
-    const OFFSET: i32 = if Self::SIX { 32 } else { 8 };
+    const STRIDE: i32 = if Self::FIVE {
+        8
+    } else if Self::SIX {
+        4
+    } else {
+        STEP
+    };
+    const OFFSET: i32 = if Self::FIVE {
+        16
+    } else if Self::SIX {
+        32
+    } else {
+        8
+    };
     /// Packs exactly sixteen complete rows. Non-finite scales are rejected.
     pub fn pack(rows: &[Block]) -> Option<Self> {
-        const { assert!(BYTES == 256 || BYTES == 384) };
+        const { assert!(BYTES == 256 || BYTES == 320 || BYTES == 384) };
         if B == 0 || rows.len() != 16 * B || rows.iter().any(|b| !half(b.scale).is_finite()) {
             return None;
         }
@@ -91,7 +104,9 @@ impl<const B: usize, const BYTES: usize> Panel<B, BYTES> {
                     let code = (h + Self::OFFSET) as u8;
                     let lane = r * 4 + i % 4;
                     p.codes[b][group / 2 * 64 + lane] |= (code & 15) << (group % 2 * 4);
-                    if Self::SIX {
+                    if Self::FIVE {
+                        p.codes[b][256 + lane] |= (code >> 4) << group;
+                    } else if Self::SIX {
                         // One high plane per four groups of four input bytes.
                         p.codes[b][256 + group / 4 * 64 + lane] |= (code >> 4) << (group % 4 * 2);
                     }
@@ -137,7 +152,10 @@ impl<const B: usize, const BYTES: usize> Panel<B, BYTES> {
                     let (lo, hi) = (x.groups[2 * pair], x.groups[2 * pair + 1]);
                     for (r, (sum, w)) in sums.iter_mut().zip(bytes.as_chunks::<4>().0).enumerate() {
                         for k in 0..4 {
-                            let high = if Self::SIX {
+                            let high = if Self::FIVE {
+                                let bits = self.codes[b][256 + r * 4 + k] >> (pair * 2);
+                                (bits & 1) | ((bits & 2) << 1)
+                            } else if Self::SIX {
                                 self.codes[b][256 + pair / 2 * 64 + r * 4 + k] >> (4 * (pair % 2))
                             } else {
                                 0
@@ -177,7 +195,24 @@ impl<const B: usize, const BYTES: usize> Panel<B, BYTES> {
                     let w = _mm512_load_si512(self.codes[b].as_ptr().add(64 * pair).cast());
                     let mut lo = _mm512_and_si512(w, mask);
                     let mut hi = _mm512_and_si512(_mm512_srli_epi32::<4>(w), mask);
-                    if Self::SIX {
+                    if Self::FIVE {
+                        let upper = _mm512_load_si512(self.codes[b].as_ptr().add(256).cast());
+                        let upper = match pair {
+                            0 => upper,
+                            1 => _mm512_srli_epi32::<2>(upper),
+                            2 => _mm512_srli_epi32::<4>(upper),
+                            _ => _mm512_srli_epi32::<6>(upper),
+                        };
+                        let bits = _mm512_set1_epi8(16);
+                        lo = _mm512_or_si512(
+                            lo,
+                            _mm512_and_si512(bits, _mm512_slli_epi32::<4>(upper)),
+                        );
+                        hi = _mm512_or_si512(
+                            hi,
+                            _mm512_and_si512(bits, _mm512_slli_epi32::<3>(upper)),
+                        );
+                    } else if Self::SIX {
                         let upper = _mm512_load_si512(
                             self.codes[b].as_ptr().add(256 + 64 * (pair / 2)).cast(),
                         );
@@ -239,6 +274,7 @@ mod tests {
     #[test]
     fn full_scores_stay_inside_the_radius() {
         check_radius::<256>();
+        check_radius::<320>();
         check_radius::<384>();
     }
 
@@ -258,7 +294,10 @@ mod tests {
                 for b in 0..4 {
                     x[b].values = w[5 * 4 + b].values.map(|v| {
                         let v = v as i32;
-                        ((v - STEP * (v + 8).div_euclid(STEP).clamp(-8, 7)) * 8) as i8
+                        let step = Panel::<4, BYTES>::STRIDE;
+                        let offset = Panel::<4, BYTES>::OFFSET;
+                        let h = (v + step / 2).div_euclid(step).clamp(-offset, offset - 1);
+                        ((v - step * h) * 8) as i8
                     });
                     x[b].scale = w[5 * 4 + b].scale;
                 }
