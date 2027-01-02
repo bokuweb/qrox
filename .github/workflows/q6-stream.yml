@@ -120,7 +120,10 @@ jobs:
           fi
           if [[ "${{ inputs.pair_layers }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native"
+            cargo test --locked --release --bin qrox pair_tune:: -- --nocapture
             for n in 4 2 4; do
+              QROX_PAIR_SCALING=1 RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_pair_layers -- --ignored --nocapture | tee pair.log
+              test "$(grep -c '^pair_layers threads=' pair.log)" -eq 4
               RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_pair_layers -- --ignored --nocapture | tee pair.log
               test "$(grep -c '^pair_layers threads=' pair.log)" -eq 4
               QROX_PAIR_ABLATE=1 RAYON_NUM_THREADS=$n cargo test --locked --release --bin qrox profile_pair_layers -- --ignored --nocapture | tee pair.log

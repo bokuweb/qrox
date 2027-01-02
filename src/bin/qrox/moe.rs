@@ -1,4 +1,7 @@
 //! One FFN with synthetic input, unit router scale and optional shared expert.
+#[cfg(feature = "runtime")]
+#[path = "pair_tune.rs"]
+pub(super) mod pair_tune;
 use super::gguf::Index;
 use qrox::{
     q45,
@@ -2700,17 +2703,26 @@ impl Layer {
         } else {
             None
         };
-        dispatch_groups(
-            groups,
-            &self.experts,
-            inputs,
-            self.wide_q45,
-            self.chunk_groups && count > 48,
-            self.spread_groups,
-            (live && LIVE_SPLIT.get()) || (J == 48 && inputs.len() == 6 &&
-                FULL_SPLIT.with_borrow(|flag| flag.as_ref().is_some_and(|f|
-                    f.load(std::sync::atomic::Ordering::Relaxed)))),
+        let tune = if live && inputs.len() == 2 && (8..=16).contains(&groups.len()) {
+            pair_tune::TUNER.with_borrow(Clone::clone).and_then(|tuner| {
+                let [gate, up, down] = &self.experts[groups[0].0[0].0];
+                (matches!(gate.0, 13 | 14) && up.0 == gate.0 && down.0 == 14)
+                    .then_some((tuner, gate.0, 16 - groups.len()))
+            })
+        } else {
+            None
+        };
+        let dispatch = |split| dispatch_groups(
+            groups, &self.experts, inputs, self.wide_q45,
+            self.chunk_groups && count > 48, self.spread_groups, split,
         );
+        if let Some((tuner, gate, shared)) = tune {
+            tuner.run(gate, shared, dispatch);
+        } else {
+            dispatch((live && LIVE_SPLIT.get()) || (J == 48 && inputs.len() == 6 &&
+                FULL_SPLIT.with_borrow(|flag| flag.as_ref().is_some_and(|f|
+                    f.load(std::sync::atomic::Ordering::Relaxed)))));
+        }
         let profile = profile.map(|stats| (stats, Instant::now()));
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {

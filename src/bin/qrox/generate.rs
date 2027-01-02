@@ -1740,6 +1740,11 @@ pub fn run(
     ))]
     let mut cached_head = None;
     let mut references = std::collections::BTreeMap::new();
+    let pair_tune_flags = flags("QROX_MTP_PAIR_TUNE", "0")?;
+    if pair_tune_flags.contains(&true) && (!use_mtp || six || !model.idx.q6_embedding()
+        || SPLIT_OPTIONS.into_iter().any(|k| std::env::var_os(k).is_some())) {
+        return Err(invalid());
+    }
     let fixed_q6_mtp = adaptive_mtp == [false]
         && mtp_backoff == [false]
         && mtp_coarse == 2
@@ -1759,7 +1764,8 @@ pub fn run(
     let rounds = threads.len();
     for (round, t) in threads.into_iter().enumerate() {
         let live_join = live_joins[round % live_joins.len()];
-        let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
+        let pair_tune = pair_tune_flags[round % pair_tune_flags.len()];
+        let split = !pair_tune && auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
         let trim_residual = trim_suffix || (use_mtp && residual_flags[round % residual_flags.len()]);
         let compact_pair = trim_residual && compact_flags[round % compact_flags.len()];
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
@@ -2186,9 +2192,11 @@ pub fn run(
         }
         let live_profile = live_profile || mtp_expert_guard || dflash_route_width;
         let full_split = full_flags[round % full_flags.len()];
+        let tuner = pair_tune.then(|| std::sync::Arc::new(crate::moe::pair_tune::Tuner::default()));
         let full_gate = full_split.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let traffic = live_profile.then(|| std::sync::Arc::new(crate::moe::ExpertTraffic::default()));
         pool.broadcast(|_| {
+            crate::moe::pair_tune::TUNER.with_borrow_mut(|slot| *slot = tuner.clone());
             crate::moe::FULL_SPLIT.with_borrow_mut(|f| *f = full_gate.clone());
             crate::moe::LIVE_TRAFFIC.with_borrow_mut(|t| *t = traffic.clone());
             crate::moe::PANEL_MIN.set(panel_min);
@@ -2286,10 +2294,10 @@ pub fn run(
             crate::moe::LIVE_BUSY_SPLIT.set(busy_split);
             crate::moe::LIVE_FLAT_TWO.set(flat_two);
             crate::moe::LIVE_DOWN8.set(down8);
-            crate::moe::LIVE_GROUP_SPLIT.set(group_split);
+            crate::moe::LIVE_GROUP_SPLIT.set(if pair_tune { 4 } else { group_split });
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_QUEUE_LOCAL.set(queue_local);
-            crate::moe::LIVE_STACK_PAIR.set(stack_pair);
+            crate::moe::LIVE_STACK_PAIR.set(pair_tune || stack_pair);
             crate::moe::DIRECT_ROWS.set(0);
             crate::moe::LIVE_DIRECT_GROUP.set(direct_group);
             crate::moe::LIVE_STAGE_DOWN.set(stage_down);
@@ -3176,6 +3184,9 @@ pub fn run(
                 "gdn_pair_rows={pair_rows} input_calls={ni} output_calls={no} direct_calls={direct} input_ms={:.3} output_ms={:.3}",
                 ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
             );
+        }
+        if let Some(tuner) = tuner {
+            tuner.report();
         }
         if live_profile {
             let mut total = crate::moe::LiveExpertProfile::default();
